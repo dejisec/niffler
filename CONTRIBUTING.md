@@ -42,6 +42,9 @@ Rust 1.95 toolchain, `cargo-deny` and `jq`.
 `ci/gate.sh --lab [--server auto|kernel|ganesha]` then runs the lab (default ganesha, as on pull
 requests). Logs are in `target/gate/` until the gate passes.
 
+CI runs on Linux only. On macOS, `ci/gate.sh` on a Mac is the check before a commit, and the Release workflow
+runs the tests on both macOS targets.
+
 In CI, pull requests and `main` run one lab job. The weekly run, a manual run (unless `full` is unticked)
 and every release also run the lab under valgrind and on kernel nfsd, and the tests without `nfs4`. Start
 the CI workflow by hand after a change to the NFSv4 shim or the libnfs pin.

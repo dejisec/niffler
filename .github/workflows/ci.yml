@@ -61,18 +61,11 @@ jobs:
         run: if ci/check-binary.sh --static-only /bin/ls; then echo "::error::check-binary.sh accepted /bin/ls"; exit 1; fi
 
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-26.04, macos-26]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - if: runner.os == 'macOS'
-        run: brew install libnfs pkgconf
       - run: rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -82,10 +75,7 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: test-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - if: runner.os == 'Linux'
-        run: ci/setup-libnfs.sh
-      - if: runner.os == 'macOS'
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: ci/setup-libnfs.sh
       - run: cargo test --locked --all-features
         env: { NIFFLER_REQUIRE_PTY: "1" }
       - if: env.FULL == 'true'
