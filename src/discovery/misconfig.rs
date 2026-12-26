@@ -1,329 +1,285 @@
-use std::net::SocketAddr;
+//! The misconfiguration checks of one export, each in its own task with its own session,
+//! connection slot and budget. Every check that runs leaves a record, whatever its status.
 
-use crate::nfs::auth::AuthCreds;
-use crate::nfs::connector::NfsConnector;
-use crate::nfs::types::Misconfiguration;
-use crate::nfs::v3::Nfs3Connector;
+pub mod insecure;
+pub mod root_squash;
+pub mod subtree;
+pub mod world;
 
-/// Heuristic check for `no_root_squash` on an export.
-///
-/// Connects as UID 0 and attempts `getattr` on the root handle. If successful,
-/// flags `PossibleNoRootSquash`. Note: this is NOT conclusive — with `root_squash`
-/// enabled, UID 0 is squashed to `nobody`, which can still `getattr` on
-/// world-readable (0o755) directories. A definitive check would require `setattr`
-/// or a write operation, which `NfsOps` does not currently expose.
-pub async fn check_no_root_squash(
-    connector: &dyn NfsConnector,
-    host: &str,
-    export: &str,
-) -> Option<Misconfiguration> {
-    let mut ops = match connector.connect(host, export, &AuthCreds::root()).await {
-        Ok(ops) => ops,
-        Err(e) => {
-            tracing::debug!(host, export, error = %e, "no_root_squash check: connect failed (inconclusive)");
-            return None;
-        }
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::task::JoinSet;
+use tracing::warn;
+
+use super::ctx::{CHECK_SLOT_WAIT, DiscoveryCtx, bounded, drain};
+use super::error::StepError;
+use super::export::ExportProbe;
+use crate::core::inventory::{CheckStatus, MisconfigKind, MisconfigRecord, MountStatus};
+use crate::nfs::{NfsError, NfsOps, NfsResult};
+use crate::pipeline::report::panic_message;
+use crate::pipeline::{Counter, LeaseError, RawPermit};
+use insecure::InsecureStep;
+
+type Verdict = (CheckStatus, String);
+
+pub(crate) async fn run_checks(
+    ctx: &Arc<DiscoveryCtx>,
+    p: Arc<ExportProbe>,
+) -> Vec<MisconfigRecord> {
+    let record = |kind, (status, evidence): Verdict| MisconfigRecord {
+        host: Arc::clone(&p.host.label),
+        export: p.export.clone(),
+        kind,
+        status,
+        evidence,
     };
-    let root = ops.root_handle().clone();
-    match ops.getattr(&root).await {
-        Ok(_) => Some(Misconfiguration::PossibleNoRootSquash),
-        Err(e) => {
-            tracing::debug!(host, export, error = %e, "no_root_squash check: getattr denied");
-            None
+    let mut out = Vec::new();
+    if let Some(groups) = &p.groups {
+        out.push(record(
+            MisconfigKind::WorldExport,
+            world::check_world_export(groups),
+        ));
+    }
+    if p.mount == MountStatus::NotAttempted {
+        return out;
+    }
+    let mut kinds = vec![MisconfigKind::InsecurePort];
+    if ctx.checks.root_squash {
+        kinds.push(MisconfigKind::NoRootSquash);
+    }
+    if ctx.checks.subtree_escape {
+        kinds.push(MisconfigKind::SubtreeEscape);
+    }
+    let mut set = JoinSet::new();
+    let mut spawned = HashMap::new();
+    for kind in kinds {
+        let (ctx, p) = (Arc::clone(ctx), Arc::clone(&p));
+        let id = set.spawn(async move { check(&ctx, &p, kind).await }).id();
+        spawned.insert(id, kind);
+    }
+    loop {
+        let joined = tokio::select! {
+            biased;
+            () = ctx.token.cancelled() => {
+                drain(&mut set).await;
+                return out;
+            }
+            j = set.join_next_with_id() => j,
+        };
+        match joined {
+            None => return out,
+            Some(Ok((id, verdict))) => {
+                if let (Some(kind), Some(v)) = (spawned.remove(&id), verdict) {
+                    out.push(record(kind, v));
+                }
+            }
+            Some(Err(e)) if e.is_panic() => {
+                let Some(kind) = spawned.remove(&e.id()) else {
+                    continue;
+                };
+                let msg = panic_message(&*e.into_panic());
+                ctx.stats.inc(Counter::DiscoveryPanics);
+                warn!(
+                    host = %p.host.label,
+                    export = p.export.as_str(),
+                    "{} check panicked: {msg}",
+                    kind.as_str()
+                );
+                out.push(record(
+                    kind,
+                    (CheckStatus::Inconclusive, format!("check panicked: {msg}")),
+                ));
+            }
+            Some(Err(_)) => {}
         }
     }
 }
 
-/// Detect if the export accepts connections from non-privileged ports.
-///
-/// Creates its own connector with `privileged_port=false` to test whether the
-/// server accepts unprivileged connections. If the unprivileged connection
-/// succeeds and `getattr` works, the export has `insecure` set. If the
-/// connection is refused, the server requires privileged ports (secure).
-pub async fn check_insecure_export(
-    host: &str,
-    export: &str,
-    proxy: Option<SocketAddr>,
-) -> Option<Misconfiguration> {
-    let connector = match proxy {
-        Some(addr) => Nfs3Connector::with_proxy(addr),
-        None => Nfs3Connector::new(false),
-    };
-    let mut ops = match connector.connect(host, export, &AuthCreds::nobody()).await {
-        Ok(ops) => ops,
-        Err(e) => {
-            tracing::debug!(host, export, error = %e, "insecure_export check: unprivileged connect failed (server is secure)");
-            return None; // Can't connect without privileged port = server is secure
-        }
-    };
-    let root = ops.root_handle().clone();
-    match ops.getattr(&root).await {
-        Ok(_) => Some(Misconfiguration::InsecureExport),
-        Err(e) => {
-            tracing::debug!(host, export, error = %e, "insecure_export check: getattr denied");
-            None
-        }
+/// `None` when the check was cancelled.
+async fn check(ctx: &DiscoveryCtx, p: &ExportProbe, kind: MisconfigKind) -> Option<Verdict> {
+    match kind {
+        MisconfigKind::InsecurePort => insecure_port(ctx, p).await,
+        MisconfigKind::NoRootSquash => no_root_squash(ctx, p).await,
+        MisconfigKind::SubtreeEscape => subtree_escape(ctx, p).await,
+        MisconfigKind::WorldExport => None,
     }
 }
 
-/// Detect if the export is vulnerable to `subtree_check` bypass.
-/// Attempts to `LOOKUP ".."` from the export root. If the server returns a
-/// different handle (i.e. the actual parent directory), `subtree_check` is
-/// likely disabled — the client has escaped the export boundary.
-pub async fn check_subtree_bypass(
-    connector: &dyn NfsConnector,
-    host: &str,
-    export: &str,
-) -> Option<Misconfiguration> {
-    let mut ops = match connector.connect(host, export, &AuthCreds::nobody()).await {
-        Ok(ops) => ops,
-        Err(e) => {
-            tracing::debug!(host, export, error = %e, "subtree_check check: connect failed (inconclusive)");
-            return None;
-        }
+fn not_mounted(m: &MountStatus) -> Option<Verdict> {
+    let detail = match m {
+        MountStatus::Mounted { .. } => return None,
+        MountStatus::NotAttempted => "not attempted",
+        MountStatus::Denied { detail } | MountStatus::Failed { detail } => detail,
     };
-    let root = ops.root_handle().clone();
-    let (parent_fh, _) = match ops.lookup(&root, "..").await {
-        Ok(result) => result,
-        Err(e) => {
-            tracing::debug!(host, export, error = %e, "subtree_check check: lookup .. failed (likely enforced)");
-            return None;
-        }
-    };
-    // If ".." resolved back to the export root, subtree_check is enforced.
-    if parent_fh == root {
-        return None;
-    }
-    // The handle points outside the export — confirm access.
-    match ops.getattr(&parent_fh).await {
-        Ok(_) => Some(Misconfiguration::SubtreeBypass),
-        Err(e) => {
-            tracing::debug!(host, export, error = %e, "subtree_check check: getattr on parent denied");
-            None
-        }
+    Some((
+        CheckStatus::Inconclusive,
+        format!("export not mounted: {detail}"),
+    ))
+}
+
+/// The wait is bounded apart from the check's budget, so a host the walker saturates defers the
+/// check instead of failing it.
+async fn slot(ctx: &DiscoveryCtx, p: &ExportProbe) -> Result<RawPermit, Option<Verdict>> {
+    match bounded(
+        &ctx.token,
+        CHECK_SLOT_WAIT,
+        "slot",
+        ctx.conns.acquire_raw(&p.host_ref),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => Ok(permit),
+        Err(StepError::Cancelled) | Ok(Err(LeaseError::Cancelled)) => Err(None),
+        Ok(Err(e)) => Err(Some((
+            CheckStatus::Inconclusive,
+            format!("no connection slot: {e}"),
+        ))),
+        Err(StepError::Timeout { .. }) => Err(Some((
+            CheckStatus::Inconclusive,
+            format!(
+                "deferred: no free connection slot for {} within {} s (the walker is using all {})",
+                p.host.label,
+                CHECK_SLOT_WAIT.as_secs(),
+                ctx.conns.limits().max_per_host
+            ),
+        ))),
     }
 }
 
-/// Run all misconfiguration checks on an export.
-pub async fn detect_misconfigurations(
-    connector: &dyn NfsConnector,
-    host: &str,
-    export: &str,
-    check_subtree: bool,
-    proxy: Option<SocketAddr>,
-) -> Vec<Misconfiguration> {
-    let mut misconfigs = Vec::new();
-
-    if let Some(m) = check_no_root_squash(connector, host, export).await {
-        misconfigs.push(m);
+async fn budgeted(
+    ctx: &DiscoveryCtx,
+    budget: Duration,
+    op: &'static str,
+    body: impl Future<Output = Verdict>,
+) -> Option<Verdict> {
+    match bounded(&ctx.token, budget, op, body).await {
+        Ok(v) => Some(v),
+        Err(StepError::Cancelled) => None,
+        Err(e @ StepError::Timeout { .. }) => Some((CheckStatus::Inconclusive, e.to_string())),
     }
+}
 
-    if let Some(m) = check_insecure_export(host, export, proxy).await {
-        misconfigs.push(m);
+/// A raw session as the primary identity, closed when the check ends.
+async fn session(ctx: &DiscoveryCtx, p: &ExportProbe) -> NfsResult<Box<dyn NfsOps>> {
+    ctx.factory
+        .get_unforced(p.version)
+        .connect(&p.host.addr, p.export.as_str(), &ctx.primary)
+        .await
+}
+
+fn session_failed(e: &NfsError) -> Verdict {
+    (
+        CheckStatus::Inconclusive,
+        format!("cannot open a check session: {e}"),
+    )
+}
+
+fn budget(ctx: &DiscoveryCtx, rpcs: usize) -> Duration {
+    ctx.opts.max_connect_time()
+        + ctx
+            .opts
+            .rpc_timeout
+            .saturating_mul(u32::try_from(rpcs).unwrap_or(u32::MAX))
+}
+
+async fn insecure_port(ctx: &DiscoveryCtx, p: &ExportProbe) -> Option<Verdict> {
+    if let Some(v) = not_mounted(&p.mount) {
+        return Some(v);
     }
-
-    if check_subtree && let Some(m) = check_subtree_bypass(connector, host, export).await {
-        misconfigs.push(m);
+    let step = insecure::insecure_status(p.source_privileged, ctx.opts.proxy.is_some());
+    if let InsecureStep::Decided(status, why) = step {
+        return Some((status, why));
     }
+    let Some(unprivileged) = &ctx.unprivileged else {
+        return Some((
+            CheckStatus::Inconclusive,
+            "no unprivileged connector could be built".into(),
+        ));
+    };
+    let _permit = match slot(ctx, p).await {
+        Ok(permit) => permit,
+        Err(v) => return v,
+    };
+    let limit = budget(ctx, 3);
+    let connector = unprivileged.get_unforced(p.version);
+    budgeted(
+        ctx,
+        limit + Duration::from_secs(1),
+        "insecure_port check",
+        insecure::probe_unprivileged(
+            connector.as_ref(),
+            &p.host.addr,
+            p.export.as_str(),
+            &ctx.primary,
+            limit,
+        ),
+    )
+    .await
+}
 
-    misconfigs
+async fn no_root_squash(ctx: &DiscoveryCtx, p: &ExportProbe) -> Option<Verdict> {
+    if let Some(v) = not_mounted(&p.mount) {
+        return Some(v);
+    }
+    let _permit = match slot(ctx, p).await {
+        Ok(permit) => permit,
+        Err(v) => return v,
+    };
+    let rpcs = 2 + root_squash::MAX_CANDIDATE_DIRS + 2 * root_squash::MAX_CANDIDATES;
+    budgeted(ctx, budget(ctx, rpcs), "no_root_squash check", async {
+        let mut s = match session(ctx, p).await {
+            Ok(s) => s,
+            Err(e) => return session_failed(&e),
+        };
+        let root = p.root_fh.clone().unwrap_or_else(|| s.root_handle().clone());
+        root_squash::check(
+            s.as_mut(),
+            &root,
+            p.root_attrs.as_ref(),
+            &p.first_page,
+            &ctx.primary,
+            ctx.op_limit(),
+        )
+        .await
+    })
+    .await
+}
+
+async fn subtree_escape(ctx: &DiscoveryCtx, p: &ExportProbe) -> Option<Verdict> {
+    if let Some(v) = not_mounted(&p.mount) {
+        return Some(v);
+    }
+    let (Some(root_fh), Some(root_attrs)) = (&p.root_fh, &p.root_attrs) else {
+        return Some((
+            CheckStatus::Inconclusive,
+            "export root attributes unavailable".into(),
+        ));
+    };
+    let forged = match subtree::plan_escape(p.version, root_fh, Some(root_attrs), &p.first_page) {
+        Ok(forged) => forged,
+        Err(v) => return Some(v),
+    };
+    let _permit = match slot(ctx, p).await {
+        Ok(permit) => permit,
+        Err(v) => return v,
+    };
+    let names: Vec<String> = p
+        .first_page
+        .iter()
+        .map(|e| e.name.to_escaped().into_owned())
+        .collect();
+    let limit = budget(ctx, subtree::MAX_FORGED + 2);
+    budgeted(ctx, limit, "subtree_escape check", async {
+        let mut s = match session(ctx, p).await {
+            Ok(s) => s,
+            Err(e) => return session_failed(&e),
+        };
+        subtree::try_escape(s.as_mut(), &forged, root_attrs, &names, ctx.op_limit()).await
+    })
+    .await
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::nfs::connector::MockNfsConnector;
-    use crate::nfs::errors::NfsError;
-    use crate::nfs::ops::MockNfsOps;
-    use crate::nfs::types::{NfsAttrs, NfsFh, NfsFileType};
-
-    fn mock_attrs() -> NfsAttrs {
-        NfsAttrs {
-            file_type: NfsFileType::Directory,
-            size: 4096,
-            mode: 0o755,
-            uid: 0,
-            gid: 0,
-            mtime: 0,
-        }
-    }
-
-    fn mock_ops_success() -> MockNfsOps {
-        let mut ops = MockNfsOps::new();
-        ops.expect_root_handle()
-            .return_const(NfsFh::new(vec![1, 2, 3]));
-        ops.expect_getattr().returning(|_| Ok(mock_attrs()));
-        ops
-    }
-
-    fn mock_ops_permission_denied() -> MockNfsOps {
-        let mut ops = MockNfsOps::new();
-        ops.expect_root_handle()
-            .return_const(NfsFh::new(vec![1, 2, 3]));
-        ops.expect_getattr()
-            .returning(|_| Err(Box::new(NfsError::PermissionDenied)));
-        ops
-    }
-
-    #[tokio::test]
-    async fn no_root_squash_detected_when_root_reads_succeed() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect()
-            .returning(|_, _, _| Ok(Box::new(mock_ops_success())));
-
-        let result = check_no_root_squash(&mock, "host", "/export").await;
-        assert_eq!(result, Some(Misconfiguration::PossibleNoRootSquash));
-    }
-
-    #[tokio::test]
-    async fn no_root_squash_absent_when_permission_denied() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect()
-            .returning(|_, _, _| Ok(Box::new(mock_ops_permission_denied())));
-
-        let result = check_no_root_squash(&mock, "host", "/export").await;
-        assert_eq!(result, None);
-    }
-
-    #[tokio::test]
-    async fn no_root_squash_absent_on_connection_failure() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect()
-            .returning(|_, _, _| Err(Box::new(NfsError::ConnectionLost)));
-
-        let result = check_no_root_squash(&mock, "host", "/export").await;
-        assert_eq!(result, None);
-    }
-
-    // Note: check_insecure_export now creates its own Nfs3Connector internally
-    // and cannot be tested with mocks. Integration tests cover it via
-    // detect_misconfigurations against a real NFS server.
-    #[tokio::test]
-    #[ignore = "requires NFS server — check_insecure_export makes real TCP connection"]
-    async fn insecure_export_detected_when_unprivileged_connects() {
-        // This test requires a real NFS server with `insecure` option.
-        // Use a literal IP: the v3 connect path expects an address, not a hostname.
-        let result = check_insecure_export("127.0.0.1", "/srv/export", None).await;
-        assert_eq!(result, Some(Misconfiguration::InsecureExport));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires NFS server — check_insecure_export makes real TCP connection"]
-    async fn insecure_export_absent_when_unprivileged_rejected() {
-        // This test requires a real NFS server that rejects unprivileged ports.
-        // Use a literal IP: the v3 connect path expects an address, not a hostname.
-        let result = check_insecure_export("127.0.0.1", "/srv/secure_export", None).await;
-        assert_eq!(result, None);
-    }
-
-    #[tokio::test]
-    async fn subtree_bypass_detected_when_parent_lookup_succeeds() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect().returning(|_, _, _| {
-            let mut ops = MockNfsOps::new();
-            let root_fh = NfsFh::new(vec![1, 2, 3]);
-            ops.expect_root_handle().return_const(root_fh);
-            // ".." returns a different handle — escaped export boundary
-            ops.expect_lookup()
-                .returning(|_, _| Ok((NfsFh::new(vec![9, 8, 7]), mock_attrs())));
-            ops.expect_getattr().returning(|_| Ok(mock_attrs()));
-            Ok(Box::new(ops))
-        });
-
-        let result = check_subtree_bypass(&mock, "host", "/export").await;
-        assert_eq!(result, Some(Misconfiguration::SubtreeBypass));
-    }
-
-    #[tokio::test]
-    async fn subtree_bypass_absent_when_lookup_returns_same_handle() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect().returning(|_, _, _| {
-            let mut ops = MockNfsOps::new();
-            let root_fh = NfsFh::new(vec![1, 2, 3]);
-            ops.expect_root_handle().return_const(root_fh.clone());
-            // ".." resolves back to root — subtree_check is enforced
-            ops.expect_lookup()
-                .returning(|_, _| Ok((NfsFh::new(vec![1, 2, 3]), mock_attrs())));
-            Ok(Box::new(ops))
-        });
-
-        let result = check_subtree_bypass(&mock, "host", "/export").await;
-        assert_eq!(result, None);
-    }
-
-    #[tokio::test]
-    async fn subtree_bypass_absent_when_lookup_fails() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect().returning(|_, _, _| {
-            let mut ops = MockNfsOps::new();
-            ops.expect_root_handle()
-                .return_const(NfsFh::new(vec![1, 2, 3]));
-            ops.expect_lookup()
-                .returning(|_, _| Err(Box::new(NfsError::PermissionDenied)));
-            Ok(Box::new(ops))
-        });
-
-        let result = check_subtree_bypass(&mock, "host", "/export").await;
-        assert_eq!(result, None);
-    }
-
-    #[tokio::test]
-    async fn subtree_bypass_absent_on_connection_failure() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect()
-            .returning(|_, _, _| Err(Box::new(NfsError::ConnectionLost)));
-
-        let result = check_subtree_bypass(&mock, "host", "/export").await;
-        assert_eq!(result, None);
-    }
-
-    #[tokio::test]
-    async fn detect_misconfigs_includes_possible_no_root_squash() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect()
-            .returning(|_, _, _| Ok(Box::new(mock_ops_success())));
-
-        // Note: check_insecure_export makes a real TCP connection to "host"
-        // which will fail (no server), so only PossibleNoRootSquash is detected.
-        let result = detect_misconfigurations(&mock, "host", "/export", false, None).await;
-        assert!(result.contains(&Misconfiguration::PossibleNoRootSquash));
-    }
-
-    #[tokio::test]
-    async fn detect_misconfigs_empty_when_all_secure() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect()
-            .returning(|_, _, _| Err(Box::new(NfsError::ConnectionLost)));
-
-        let result = detect_misconfigurations(&mock, "host", "/export", false, None).await;
-        assert!(result.is_empty());
-    }
-
-    #[tokio::test]
-    async fn detect_misconfigs_with_subtree_enabled() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect().returning(|_, _, _| {
-            let mut ops = MockNfsOps::new();
-            let root_fh = NfsFh::new(vec![1, 2, 3]);
-            ops.expect_root_handle().return_const(root_fh);
-            ops.expect_getattr().returning(|_| Ok(mock_attrs()));
-            ops.expect_lookup()
-                .returning(|_, _| Ok((NfsFh::new(vec![9, 8, 7]), mock_attrs())));
-            Ok(Box::new(ops))
-        });
-
-        let result = detect_misconfigurations(&mock, "host", "/export", true, None).await;
-        assert!(result.contains(&Misconfiguration::PossibleNoRootSquash));
-        assert!(result.contains(&Misconfiguration::SubtreeBypass));
-    }
-
-    #[tokio::test]
-    async fn detect_misconfigs_with_subtree_disabled() {
-        let mut mock = MockNfsConnector::new();
-        mock.expect_connect()
-            .returning(|_, _, _| Ok(Box::new(mock_ops_success())));
-
-        let result = detect_misconfigurations(&mock, "host", "/export", false, None).await;
-        assert!(!result.contains(&Misconfiguration::SubtreeBypass));
-    }
-}
+mod tests;

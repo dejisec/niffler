@@ -136,10 +136,6 @@ name = "DiscardDocFormatExtensions"
 scope = "FileEnumeration"
 match_location = "FileExtension"
 match_type = "Exact"
-patterns = [
-    "pod",                                         # Perl POD source
-    "1", "2", "3", "4", "5", "6", "7", "8", "9",   # Unix man page sources
-    "tex",                                         # LaTeX source
-]
+patterns = ["pod", "tex"]
 action = "Discard"
-description = "Documentation source formats -- man pages, POD, LaTeX -- no credential value"
+description = "Documentation source formats -- Perl POD, LaTeX -- no credential value (man pages are pruned by directory)"

@@ -1,0 +1,112 @@
+{% macro facet_select(id, name, label, all_label, options, oob) %}
+<select id="{{ id }}" name="{{ name }}" class="filter-select" aria-label="{{ label }}"{% if oob %} hx-swap-oob="true"{% endif %}>
+    <option value="">{{ all_label }}</option>
+    {% for o in options %}
+    <option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>
+    {% endfor %}
+</select>
+{% endmacro %}
+
+{% macro scope_select(options) %}
+<select id="scope-select" name="scan" class="filter-select" aria-label="Scan">
+    {% for o in options %}
+    <option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>
+    {% endfor %}
+</select>
+{% endmacro %}
+
+{% macro scope_form(action, options) %}
+<form class="scope-form" method="get" action="{{ action }}" autocomplete="off">
+    <select name="scan" class="filter-select" aria-label="Scan" aria-describedby="scope-hint" data-action="autosubmit">
+        {% for o in options %}
+        <option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>
+        {% endfor %}
+    </select>
+    <span id="scope-hint" hidden>Changing the scan reloads the page.</span>
+    <noscript><button type="submit" class="export-btn">Apply</button></noscript>
+</form>
+{% endmacro %}
+
+{% macro scope_banner(scope) %}
+{% if !scope.newer.is_empty() %}
+<p class="scope-banner">Newer scans: {% for l in scope.newer %}{% if !loop.first %} &middot; {% endif %}<a href="{{ l.href }}">{{ l.label }}</a>{% endfor %}</p>
+{% endif %}
+{% endmacro %}
+
+{% macro badge(b, class) %}
+<span class="{{ class }}-{{ b.class }}"{% if !b.title.is_empty() %} title="{{ b.title }}"{% endif %}>{{ b.label }}</span>
+{% endmacro %}
+
+{# A badge with its tooltip written out beside it. #}
+{% macro badge_note(b, class) %}
+{% call badge(b, class) %}{% endcall %}{% if !b.title.is_empty() %}<span class="badge-note">{{ b.title }}</span>{% endif %}
+{% endmacro %}
+
+{% macro sort_th(h) %}
+<th class="sortable" aria-sort="{{ h.aria_sort }}"><button type="button" class="sort-btn" data-action="sort" data-sort="{{ h.key }}">{{ h.label }} <span class="sort-indicator" aria-hidden="true">{{ h.arrow }}</span></button></th>
+{% endmacro %}
+
+{% macro findings_state(v, oob) %}
+<div id="findings-state" class="findings-state"{% if oob %} hx-swap-oob="true"{% endif %}>
+    <input type="hidden" name="sort" id="sort-input" value="{{ v.sort_param() }}">
+    <input type="hidden" name="dir" id="dir-input" value="{{ v.dir_param() }}">
+    <input type="hidden" name="show" id="show-input" value="{{ v.show_param() }}">
+    <input type="hidden" name="export" id="export-input" value="{{ v.export_param() }}">
+    <input type="hidden" name="page" id="page-input" value="{{ v.state.page }}">
+    <input type="hidden" name="per_page" id="per-page-input" value="{{ v.state.per_page }}">
+    <div class="show-toggle" role="group" aria-label="Show">
+        {% for t in v.show_toggles %}
+        <button type="button" id="show-{{ t.value }}" class="show-toggle-btn{% if t.pressed %} active{% endif %}"
+            aria-pressed="{{ t.pressed }}" data-action="show" data-show="{{ t.value }}">{{ t.label }}</button>
+        {% endfor %}
+    </div>
+    {% if let Some(c) = v.export_chip %}
+    <span class="chip">Export <span class="mono">{{ c.label }}</span>
+        <a id="chip-clear" class="chip-clear" href="{{ c.clear_href }}" data-action="clear-export" aria-label="Clear the export filter">&times;</a></span>
+    {% endif %}
+</div>
+{% endmacro %}
+
+{% macro export_links(v, oob) %}
+<span id="export-links" class="export-links"{% if oob %} hx-swap-oob="true"{% endif %}>
+    <a href="{{ v.export_hrefs.csv }}" class="export-btn" download>Export CSV</a>
+    <a href="{{ v.export_hrefs.json }}" class="export-btn" download>Export JSON</a>
+    <a href="{{ v.export_hrefs.jsonl }}" class="export-btn" download>Export JSONL</a>
+    <a href="{{ v.export_hrefs.tsv }}" class="export-btn" download>Export TSV</a>
+    <a href="{{ v.export_hrefs.markdown }}" class="export-btn" download>Export MD</a>
+</span>
+{% endmacro %}
+
+{% macro pagination(v) %}
+<span class="pagination-info">{% if v.total == 0 %}No results{% else %}Showing {{ v.showing_start }}&ndash;{{ v.showing_end }} of {{ v.total }} &middot; page {{ v.state.page }} of {{ v.total_pages }}{% endif %}</span>
+<div class="pagination-controls">
+{% if let Some(qs) = v.prev_qs %}
+<a id="page-prev" class="pagination-btn" rel="prev" href="/findings?{{ qs }}"
+    hx-get="/api/findings?{{ qs }}" hx-target="#findings-tbody" hx-swap="innerHTML show:#findings-form:top" hx-sync="#findings-form:replace">&larr; Prev</a>
+{% else %}
+<span class="pagination-btn" role="link" aria-disabled="true">&larr; Prev</span>
+{% endif %}
+{% if let Some(qs) = v.next_qs %}
+<a id="page-next" class="pagination-btn" rel="next" href="/findings?{{ qs }}"
+    hx-get="/api/findings?{{ qs }}" hx-target="#findings-tbody" hx-swap="innerHTML show:#findings-form:top" hx-sync="#findings-form:replace">Next &rarr;</a>
+{% else %}
+<span class="pagination-btn" role="link" aria-disabled="true">Next &rarr;</span>
+{% endif %}
+</div>
+{% endmacro %}
+
+{% macro star_button(id, star) %}
+<button type="button" id="star-{{ id }}" class="star-btn{% if star.on %} starred{% endif %}" aria-pressed="{{ star.on }}"
+    aria-label="Star finding" hx-post="/api/findings/{{ id }}/star" hx-vals='{"starred":"{{ star.next }}"}'
+    hx-swap="outerHTML" hx-sync="this:drop">{% if star.on %}&#9733;{% else %}&#9734;{% endif %}</button>
+{% endmacro %}
+
+{% macro review_button(id, review) %}
+<button type="button" id="review-{{ id }}" class="review-btn{% if review.on %} reviewed{% endif %}" aria-pressed="{{ review.on }}"
+    aria-label="Mark reviewed" hx-post="/api/findings/{{ id }}/review" hx-vals='{"reviewed":"{{ review.next }}"}'
+    hx-swap="outerHTML" hx-sync="this:drop">{% if review.on %}&#9745;{% else %}&#9744;{% endif %}</button>
+{% endmacro %}
+
+{% macro sev_badge(s) %}<span class="badge badge-{{ s.class }}">{{ s.label }}</span>{% endmacro %}
+
+{% macro path(p) %}<span class="path" dir="ltr">{% if p.absolute %}/{% endif %}{% for s in p.segments %}{% if !loop.first %}/{% endif %}<bdi>{{ s }}</bdi>{% endfor %}</span>{% endmacro %}

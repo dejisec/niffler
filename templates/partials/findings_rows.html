@@ -1,48 +1,30 @@
-{% if findings.is_empty() %}
-<tr><td colspan="11" class="empty-state">No findings match your filters</td></tr>
+{% import "partials/_macros.html" as m %}
+{% if v.rows.is_empty() %}
+<tr><td colspan="{{ v.cols() }}" class="empty-cell"><div class="empty-state">{{ v.empty_message() }}</div></td></tr>
 {% else %}
-{% for f in findings %}
-<tr class="findings-row" data-severity="{{ f.triage|lower }}">
-    <td><input type="checkbox" class="row-select" value="{{ f.id }}" onchange="onRowSelectChange()"></td>
-    <td><button class="expand-toggle" onclick="toggleDetail(this,{{ f.id }})">&#9656;</button></td>
-    <td><span class="badge badge-{{ f.triage|lower }}">{{ f.triage }}</span></td>
-    <td>{{ f.rule_name }}</td>
-    <td class="cell-pattern mono" title="{{ f.matched_pattern }}">{{ f.matched_pattern }}</td>
-    <td class="mono">{{ f.host }}</td>
-    <td class="cell-path" title="{{ f.file_path }}">{{ f.file_path }}</td>
-    <td class="cell-context" title="{{ f.context.as_deref().unwrap_or("") }}">{{ f.display_context_preview() }}</td>
-    <td class="cell-size">{{ f.display_size() }}</td>
-    <td class="cell-date" title="{{ f.last_modified }}">{{ f.display_date() }}</td>
-    <td>
-        <button class="star-btn{% if f.starred %} starred{% endif %}"
-            hx-post="/api/findings/{{ f.id }}/star" hx-swap="outerHTML">{% if f.starred %}&#9733;{% else %}&#9734;{% endif %}</button>
-        <button class="review-btn{% if f.reviewed %} reviewed{% endif %}"
-            hx-post="/api/findings/{{ f.id }}/review" hx-swap="outerHTML">{% if f.reviewed %}&#9745;{% else %}&#9744;{% endif %}</button>
+{% for f in v.rows %}
+<tr class="findings-row" data-id="{{ f.id }}" data-severity="{{ f.sev.class }}" tabindex="-1">
+    <td class="col-select"><input type="checkbox" class="row-select" value="{{ f.id }}" data-action="select-row" aria-label="Select {{ f.path.full }}"></td>
+    <td class="col-expand"><button type="button" class="expand-toggle" data-action="expand" aria-expanded="false" aria-controls="detail-{{ f.id }}" aria-label="Details for {{ f.path.full }}"
+        hx-get="/api/findings/{{ f.id }}" hx-trigger="niffler:load" hx-target="#detail-slot-{{ f.id }}" hx-swap="innerHTML" hx-sync="this:drop"><span class="chev" aria-hidden="true">&#9656;</span></button></td>
+    <td{% if f.overridden %} title="Severity set by an operator"{% endif %}>{% call m::sev_badge(f.sev) %}{% endcall %}{% if f.overridden %}<span class="override-mark" aria-hidden="true">*</span><span class="sr-only"> set by an operator</span>{% endif %}</td>
+    <td class="cell-rule">{{ f.rule }}</td>
+    <td class="cell-pattern mono" title="{{ f.pattern }}">{{ f.pattern }}</td>
+    <td class="cell-host mono">{{ f.host }}</td>
+    <td class="cell-path" dir="ltr" title="{{ f.path.full }}">{% call m::path(f.path) %}{% endcall %}</td>
+    <td class="cell-context" title="{{ f.context_title }}">{{ f.context_preview }}</td>
+    <td class="cell-size">{{ f.size }}</td>
+    <td class="cell-date" title="{{ f.mtime_full }}">{{ f.mtime_date }}</td>
+    <td class="cell-actions">
+        {% if v.read_only %}
+        {% if f.star.on %}<span class="flag-on starred" role="img" aria-label="Starred">&#9733;</span>{% endif %}
+        {% if f.review.on %}<span class="flag-on reviewed" role="img" aria-label="Reviewed">&#9745;</span>{% endif %}
+        {% else %}
+        {% call m::star_button(f.id, f.star) %}{% endcall %}
+        {% call m::review_button(f.id, f.review) %}{% endcall %}
+        {% endif %}
     </td>
 </tr>
-<tr class="detail-row" style="display:none"><td colspan="11"></td></tr>
+<tr class="detail-row" id="detail-{{ f.id }}" hidden><td colspan="{{ v.cols() }}"><div class="detail-slot" id="detail-slot-{{ f.id }}"></div></td></tr>
 {% endfor %}
-{% endif %}
-{% if is_fragment %}
-<div id="findings-pagination" hx-swap-oob="true" class="pagination">{% include "partials/_pagination.html" %}</div>
-{% endif %}
-{% if is_fragment %}
-<select id="host-select" name="host" class="filter-select"
-    hx-get="/api/findings" hx-trigger="change" hx-target="#findings-tbody"
-    hx-swap="innerHTML" hx-include="#findings-form"
-    hx-swap-oob="true">
-    <option value="">All Hosts</option>
-    {% for h in hosts %}
-    <option value="{{ h }}"{% if current_host.as_str() == h.as_str() %} selected{% endif %}>{{ h }}</option>
-    {% endfor %}
-</select>
-<select id="rule-select" name="rule" class="filter-select"
-    hx-get="/api/findings" hx-trigger="change" hx-target="#findings-tbody"
-    hx-swap="innerHTML" hx-include="#findings-form"
-    hx-swap-oob="true">
-    <option value="">All Rules</option>
-    {% for r in rules %}
-    <option value="{{ r }}"{% if current_rule.as_str() == r.as_str() %} selected{% endif %}>{{ r }}</option>
-    {% endfor %}
-</select>
 {% endif %}

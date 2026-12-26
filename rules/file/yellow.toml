@@ -13,7 +13,7 @@ name = "SuidBinaries"
 scope = "FileEnumeration"
 match_location = "FileMode"
 match_type = "Regex"
-patterns = ['^[46][1357]']
+patterns = ['^[4-7][1357]']
 action = "Snaffle"
 triage = "Yellow"
 description = "SUID binaries with owner execute -- potential privilege escalation vector"
@@ -23,7 +23,7 @@ name = "SgidBinaries"
 scope = "FileEnumeration"
 match_location = "FileMode"
 match_type = "Regex"
-patterns = ['^[26][0-7][1357]']
+patterns = ['^[2367][0-7][1357]']
 action = "Snaffle"
 triage = "Yellow"
 description = "SGID binaries with group execute -- potential privilege escalation vector"
@@ -36,6 +36,7 @@ match_type = "Exact"
 patterns = ["log"]
 action = "Snaffle"
 triage = "Yellow"
+report = "IfUnscanned"
 description = "Log files -- may contain leaked credentials or sensitive data"
 
 [[rules]]
@@ -46,6 +47,7 @@ match_type = "Exact"
 patterns = ["tmp", "temp"]
 action = "Snaffle"
 triage = "Yellow"
+report = "IfUnscanned"
 description = "Temporary files -- may contain transient secrets"
 
 [[rules]]
@@ -57,26 +59,6 @@ patterns = ['^core(\.\d+)?$']
 action = "Snaffle"
 triage = "Yellow"
 description = "Core dump files -- may contain in-memory credentials"
-
-[[rules]]
-name = "KerberosKeytab"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["keytab"]
-action = "Snaffle"
-triage = "Yellow"
-description = "Kerberos keytab files containing long-term keys"
-
-[[rules]]
-name = "KerberosCache"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "StartsWith"
-patterns = ["krb5cc_"]
-action = "Snaffle"
-triage = "Yellow"
-description = "Kerberos credential cache files"
 
 [[rules]]
 name = "PacketCaptures"
@@ -119,31 +101,90 @@ triage = "Yellow"
 description = "SSH config files -- expose hostnames, public keys, and trust relationships"
 
 [[rules]]
-name = "CronFiles"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "Exact"
-patterns = ["crontab", "anacrontab"]
-action = "Relay"
-relay_targets = ["CredentialPatterns"]
-description = "Cron configuration files -- may contain credentials in scheduled commands"
-
-[[rules]]
-name = "EnvTemplateFiles"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "Regex"
-patterns = ['\.env[._](example|sample|template|dist)$']
-action = "Snaffle"
-triage = "Yellow"
-description = "Environment variable template files -- typically contain placeholder values, not real secrets"
-
-[[rules]]
 name = "GenericDatabaseFiles"
 scope = "FileEnumeration"
 match_location = "FileExtension"
 match_type = "Exact"
-patterns = ["db"]
+patterns = ["db", "sqlite", "sqlite3"]
 action = "Snaffle"
 triage = "Yellow"
-description = "Generic .db files -- may or may not contain sensitive data"
+description = "SQLite and other .db files -- may or may not contain sensitive data"
+
+[[rules]]
+name = "WebAccessControlFiles"
+scope = "FileEnumeration"
+match_location = "FileName"
+match_type = "Exact"
+patterns = [".htaccess"]
+action = "Snaffle"
+triage = "Yellow"
+report = "IfUnscanned"
+description = "Apache access control files -- reveal protected paths and may name password files"
+
+[[rules]]
+name = "KeyFileExtensions"
+scope = "FileEnumeration"
+match_location = "FileExtension"
+match_type = "Exact"
+patterns = ["key", "pem"]
+action = "Snaffle"
+triage = "Yellow"
+report = "IfUnscanned"
+relay_targets = ["CryptoCertificates"]
+description = "Key and PEM files -- usually key material, but also Keynote decks and certificate bundles"
+
+[[rules]]
+name = "GenericSecretsFiles"
+scope = "FileEnumeration"
+match_location = "FileName"
+match_type = "Regex"
+patterns = ['(?i)(secret|credential)s?\.(ya?ml|json|toml|xml|txt|conf|env)$']
+action = "Snaffle"
+triage = "Yellow"
+report = "IfUnscanned"
+description = "Files named secrets/credentials -- likely contain sensitive material"
+
+[[rules]]
+name = "CloudConfigPaths"
+scope = "FileEnumeration"
+match_location = "FilePath"
+match_type = "Glob"
+patterns = ["**/.aws/config", "**/.azure/azureProfile.json"]
+action = "Snaffle"
+triage = "Yellow"
+report = "IfUnscanned"
+description = "Cloud CLI profiles -- account ids, regions and role names, credentials live elsewhere"
+
+[[rules]]
+name = "WindowsRegistryHiveNames"
+scope = "FileEnumeration"
+match_location = "FileName"
+match_type = "Regex"
+patterns = ['(?i)^(?:sam|system|security)(?:\.hiv)?$']
+action = "Snaffle"
+triage = "Yellow"
+report = "IfUnscanned"
+relay_targets = ["WindowsRegistryHive"]
+description = "Possible SAM, SYSTEM or SECURITY registry hive -- confirmed by the hive header when read"
+
+[[rules]]
+name = "CiscoConfigBackups"
+scope = "FileEnumeration"
+match_location = "FileName"
+match_type = "Regex"
+patterns = ['(?i)-confg$']
+action = "Snaffle"
+triage = "Yellow"
+report = "IfUnscanned"
+description = "Cisco IOS configuration backups (TFTP naming) -- may hold enable secrets and SNMP communities"
+
+[[rules]]
+name = "HighValueArchiveNames"
+scope = "FileEnumeration"
+match_location = "FileName"
+match_type = "Regex"
+patterns = ['(?i)(?:backup|bkp|dump|passw|secret|cred(?:s|ential)|(?:^|[^a-z])cred(?:\b|[_0-9])|id_rsa|id_ed25519|id_ecdsa|shadow|kdbx|ntds|\.sql)[^/]*\.(?:zip|tar|gz|tgz|bz2|tbz2|xz|txz|7z|rar|zst|lz4|lzma|cpio|pdf|odt|ods|ppt|pptx)$']
+action = "Snaffle"
+triage = "Yellow"
+override_discard = true
+description = "Archives and documents whose name suggests backups, dumps or credentials -- reported by name, not read"

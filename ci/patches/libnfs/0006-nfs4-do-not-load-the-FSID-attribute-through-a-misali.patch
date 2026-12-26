@@ -1,0 +1,37 @@
+From 2fedf88361b85dc4bd4d153de62ab8c3eded3d0e Mon Sep 17 00:00:00 2001
+From: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+Date: Wed, 25 Nov 2026 07:09:02 +1000
+Subject: nfs4: do not load the FSID attribute through a misaligned uint64_t
+
+nfs_parse_attributes() read the two halves of FATTR4_FSID by casting the
+attribute buffer to uint64_t *. XDR only guarantees 4 byte alignment, so
+when FSID follows TYPE and SIZE the pointer is misaligned. That is
+undefined behaviour, works on x86, and can fault on strict-alignment
+CPUs. Copy the 16 bytes out with memcpy() instead. nfs_dev keeps the
+same value.
+
+Found by libnfs_client_ops_fuzzer under UBSan.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+---
+ lib/nfs_v4.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/lib/nfs_v4.c b/lib/nfs_v4.c
+index baee823..6647732 100644
+--- a/lib/nfs_v4.c
++++ b/lib/nfs_v4.c
+@@ -560,8 +560,11 @@ nfs_parse_attributes(struct nfs_context *nfs, struct nfs4_cb_data *data,
+         }
+         /* FSID */
+         if (nfs4_attr_is_set(mask, FATTR4_FSID)) {
++                uint64_t fsid[2];
++
+                 CHECK_GETATTR_BUF_SPACE(len, 16);
+-                st->nfs_dev = ((uint64_t *)(void *)buf)[0] ^ ((uint64_t *)(void *)buf)[1];
++                memcpy(fsid, buf, sizeof(fsid));
++                st->nfs_dev = fsid[0] ^ fsid[1];
+                 buf += 16;
+                 len -= 16;
+         }

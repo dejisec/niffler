@@ -1,0 +1,10 @@
+[[rules]]
+name = "WindowsRegistryHive"
+scope = "ContentsEnumeration"
+match_location = "FileContentAsBytes"
+match_type = "Regex"
+patterns = ['\Aregf']
+action = "Snaffle"
+triage = "Black"
+relay_only = true
+description = "Windows registry hive (SAM, SYSTEM or SECURITY) -- local account hashes and LSA secrets"

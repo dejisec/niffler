@@ -1,52 +1,106 @@
-//! Parse a REPL input line into a `Command`.
+use std::num::NonZeroU64;
+use std::str::FromStr;
 
-use crate::nfs::NodeKind;
+use crate::core::display::escape;
+use crate::core::size::parse_size;
+use crate::nfs::{NfsVersionPref, NodeKind};
+pub(crate) use crate::shell::error::ParseError;
+use crate::shell::lex::{Stmt, Token};
+use crate::shell::spec::{self, ArgKind, Matched, Spec};
 
-/// A parsed shell command.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
-    Open(String),
-    Mount(String),
+pub(crate) enum Command {
+    Open {
+        host: String,
+    },
+    Mount {
+        export: String,
+    },
     Umount,
     Exports,
-    Df,
-    Status,
-    Version(Option<u8>),
-    Uid(u32),
-    Gid(u32),
-    Cd(String),
-    Ls {
-        long: bool,
+    Df {
         path: Option<String>,
     },
+    Status,
+    Version {
+        set: Option<NfsVersionPref>,
+    },
+    Uid {
+        uid: u32,
+    },
+    Gid {
+        gid: u32,
+    },
+    UidAuto {
+        on: Option<bool>,
+    },
+    Whoami,
+    Harvest {
+        path: Option<String>,
+    },
+    SquashTest {
+        path: Option<String>,
+        no_write: bool,
+    },
     Pwd,
-    Lcd(Option<String>),
-    Stat(String),
-    Handle(Option<String>),
-    Cat(String),
+    Cd {
+        path: Option<String>,
+    },
+    Ls {
+        path: Option<String>,
+        long: bool,
+        human: bool,
+    },
+    Stat {
+        path: String,
+    },
+    Readlink {
+        path: String,
+    },
+    Handle {
+        arg: Option<String>,
+    },
+    Lcd {
+        dir: Option<String>,
+    },
+    Lpwd,
+    Cat {
+        path: String,
+        raw: bool,
+        max: Option<u64>,
+    },
     Get {
         remote: String,
         local: Option<String>,
+        force: bool,
     },
     Put {
         local: String,
         remote: Option<String>,
+        force: bool,
     },
-    Rm(String),
-    Mkdir(String),
-    Rmdir(String),
+    Rm {
+        path: String,
+    },
+    Mkdir {
+        path: String,
+    },
+    Rmdir {
+        path: String,
+    },
     Chmod {
         mode: u32,
         path: String,
     },
     Chown {
-        uid: u32,
+        uid: Option<u32>,
         gid: Option<u32>,
         path: String,
     },
     Mv {
         from: String,
         to: String,
+        force: bool,
     },
     Ln {
         target: String,
@@ -61,511 +115,460 @@ pub enum Command {
         kind: NodeKind,
         spec: Option<(u32, u32)>,
     },
-    Harvest,
-    Whoami,
-    SquashTest(Option<String>),
-    UidAuto(Option<bool>),
-    Scan(Option<String>),
-    Find(String),
-    Snaffle(String),
-    Help,
+    Scan {
+        path: Option<String>,
+        record: bool,
+        verbose: bool,
+        limits: WalkOverrides,
+    },
+    Find {
+        pattern: String,
+        path: Option<String>,
+        full_path: bool,
+        kind: Option<EntryKind>,
+        limits: WalkOverrides,
+    },
+    Snaffle {
+        path: String,
+    },
+    Help {
+        topic: Option<String>,
+    },
     Quit,
-    Noop,
 }
 
-/// Error returned when a line cannot be parsed into a command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseError(pub String);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WalkOverrides {
+    pub max_depth: Option<usize>,
+    pub max_files: Option<NonZeroU64>,
+}
 
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    File,
+    Dir,
+    Link,
+}
+
+pub(crate) fn parse(stmt: &Stmt) -> Result<Command, ParseError> {
+    let Some((first, rest)) = stmt.tokens.split_first() else {
+        return Err(ParseError("empty statement".into()));
+    };
+    let spec = spec::lookup(&first.text).ok_or_else(|| spec::unknown_command(&first.text))?;
+    let usage = |msg: String| ParseError(format!("{msg}; usage: {}", spec.usage));
+    let mut m = Matched::default();
+    let mut flags_done = false;
+    let mut it = rest.iter();
+    while let Some(tok) = it.next() {
+        if flags_done || !tok.flag_eligible || tok.text == "-" {
+            let kind = spec.args.get(m.pos.len()).map(|a| a.kind);
+            m.pos.push_back(positional(tok, kind));
+            continue;
+        }
+        if tok.text == "--" && !tok.quoted {
+            flags_done = true;
+            continue;
+        }
+        if let Some(long) = tok.text.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            let Some(flag) = spec.flag_by_long(name) else {
+                if name == "help" {
+                    return Ok(help_for(spec));
+                }
+                return Err(unknown_flag(spec, &tok.text));
+            };
+            let value = match (flag.value, inline) {
+                (None, None) => None,
+                (None, Some(_)) => return Err(usage(format!("--{name} takes no value"))),
+                (Some(_), Some(v)) => Some(v),
+                (Some(_), None) => Some(
+                    it.next()
+                        .map(|t| t.text.clone())
+                        .ok_or_else(|| usage(format!("--{name} needs a value")))?,
+                ),
+            };
+            m.flags.push((flag, value));
+            continue;
+        }
+        if tok.text == "-h" && spec.flag_by_short('h').is_none() {
+            return Ok(help_for(spec));
+        }
+        let shorts = &tok.text[1..];
+        for (i, c) in shorts.char_indices() {
+            let flag = spec
+                .flag_by_short(c)
+                .ok_or_else(|| unknown_flag(spec, &format!("-{c}")))?;
+            if flag.value.is_none() {
+                m.flags.push((flag, None));
+                continue;
+            }
+            let attached = &shorts[i + c.len_utf8()..];
+            let value = if attached.is_empty() {
+                it.next()
+                    .map(|t| t.text.clone())
+                    .ok_or_else(|| usage(format!("-{c} needs a value")))?
+            } else {
+                attached.to_string()
+            };
+            m.flags.push((flag, Some(value)));
+            break;
+        }
+    }
+    if let Some(missing) = spec.args.iter().filter(|a| a.required).nth(m.pos.len()) {
+        return Err(usage(format!("missing <{}>", missing.name)));
+    }
+    if m.pos.len() > spec.args.len() {
+        return Err(usage("too many arguments".into()));
+    }
+    (spec.build)(&mut m).map_err(|e| usage(e.0))
+}
+
+/// A quoted `~x` names a local file of that name; `~` and `~/x` mean HOME, quoted or not,
+/// because completion quotes them.
+fn positional(tok: &Token, kind: Option<ArgKind>) -> String {
+    let local = matches!(kind, Some(ArgKind::LocalPath | ArgKind::LocalDir));
+    match tok.text.strip_prefix('~') {
+        Some(rest) if tok.quoted && local && !rest.is_empty() && !rest.starts_with('/') => {
+            format!("./{}", tok.text)
+        }
+        _ => tok.text.clone(),
     }
 }
-impl std::error::Error for ParseError {}
 
-fn err(msg: impl Into<String>) -> ParseError {
+/// `<command> --help` runs nothing, whatever else is on the line.
+fn help_for(spec: &Spec) -> Command {
+    Command::Help {
+        topic: Some(spec.name.to_owned()),
+    }
+}
+
+fn unknown_flag(spec: &Spec, flag: &str) -> ParseError {
+    ParseError(format!(
+        "unknown flag {flag} for {}; usage: {}",
+        spec.name, spec.usage
+    ))
+}
+
+fn invalid(msg: impl Into<String>) -> ParseError {
     ParseError(msg.into())
 }
 
-/// Parse a single input line into a `Command`. Whitespace-only lines are `Noop`.
-pub fn parse(line: &str) -> Result<Command, ParseError> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Ok(Command::Noop);
+fn number<T: FromStr>(s: &str, what: &str) -> Result<T, ParseError> {
+    if s.starts_with(['+', '-']) {
+        return Err(invalid(format!("{what} must be a plain number, got {s}")));
     }
-    let mut parts = trimmed.split_whitespace();
-    let cmd = parts.next().unwrap();
-    let rest: Vec<&str> = parts.collect();
-
-    let one = |args: &[&str]| -> Result<String, ParseError> {
-        match args {
-            [a] => Ok((*a).to_string()),
-            _ => Err(err(format!("`{cmd}` takes exactly one argument"))),
-        }
-    };
-
-    match cmd {
-        "open" | "host" => Ok(Command::Open(one(&rest)?)),
-        "mount" => Ok(Command::Mount(one(&rest)?)),
-        "umount" => Ok(Command::Umount),
-        "exports" => Ok(Command::Exports),
-        "df" => Ok(Command::Df),
-        "status" => Ok(Command::Status),
-        "version" => match rest.as_slice() {
-            [] => Ok(Command::Version(None)),
-            [v] => Ok(Command::Version(Some(
-                v.parse().map_err(|_| err("version must be 3 or 4"))?,
-            ))),
-            _ => Err(err("`version` takes at most one argument")),
-        },
-        "uid" => match rest.as_slice() {
-            ["auto"] => Ok(Command::UidAuto(None)),
-            ["auto", "on"] => Ok(Command::UidAuto(Some(true))),
-            ["auto", "off"] => Ok(Command::UidAuto(Some(false))),
-            ["auto", _] => Err(err("usage: uid auto [on|off]")),
-            [n] => Ok(Command::Uid(
-                n.parse().map_err(|_| err("uid must be a number"))?,
-            )),
-            _ => Err(err("usage: uid <n> | uid auto [on|off]")),
-        },
-        "gid" => Ok(Command::Gid(
-            one(&rest)?
-                .parse()
-                .map_err(|_| err("gid must be a number"))?,
-        )),
-        "cd" => Ok(Command::Cd(one(&rest)?)),
-        "pwd" => Ok(Command::Pwd),
-        "lcd" => match rest.as_slice() {
-            [] => Ok(Command::Lcd(None)),
-            [p] => Ok(Command::Lcd(Some((*p).to_string()))),
-            _ => Err(err("`lcd` takes at most one argument")),
-        },
-        "stat" => Ok(Command::Stat(one(&rest)?)),
-        "cat" => Ok(Command::Cat(one(&rest)?)),
-        "ls" => {
-            let long = rest.first() == Some(&"-l");
-            let path = if long { rest.get(1) } else { rest.first() };
-            if (long && rest.len() > 2) || (!long && rest.len() > 1) {
-                return Err(err("usage: ls [-l] [path]"));
-            }
-            Ok(Command::Ls {
-                long,
-                path: path.map(|s| s.to_string()),
-            })
-        }
-        "get" => match rest.as_slice() {
-            [r] => Ok(Command::Get {
-                remote: (*r).to_string(),
-                local: None,
-            }),
-            [r, l] => Ok(Command::Get {
-                remote: (*r).to_string(),
-                local: Some((*l).to_string()),
-            }),
-            _ => Err(err("usage: get <remote> [local]")),
-        },
-        "handle" => match rest.as_slice() {
-            [] => Ok(Command::Handle(None)),
-            [h] => Ok(Command::Handle(Some((*h).to_string()))),
-            _ => Err(err("usage: handle [hex]")),
-        },
-        "put" => match rest.as_slice() {
-            [l] => Ok(Command::Put {
-                local: (*l).to_string(),
-                remote: None,
-            }),
-            [l, r] => Ok(Command::Put {
-                local: (*l).to_string(),
-                remote: Some((*r).to_string()),
-            }),
-            _ => Err(err("usage: put <local> [remote]")),
-        },
-        "rm" => Ok(Command::Rm(one(&rest)?)),
-        "mkdir" => Ok(Command::Mkdir(one(&rest)?)),
-        "rmdir" => Ok(Command::Rmdir(one(&rest)?)),
-        "chmod" => match rest.as_slice() {
-            [m, path] => Ok(Command::Chmod {
-                mode: u32::from_str_radix(m, 8).map_err(|_| err("mode must be octal, e.g. 644"))?,
-                path: (*path).to_string(),
-            }),
-            _ => Err(err("usage: chmod <octal-mode> <path>")),
-        },
-        "chown" => match rest.as_slice() {
-            [owner, path] => {
-                let (uid, gid) = parse_owner(owner)?;
-                Ok(Command::Chown {
-                    uid,
-                    gid,
-                    path: (*path).to_string(),
-                })
-            }
-            _ => Err(err("usage: chown <uid[:gid]> <path>")),
-        },
-        "mv" => match rest.as_slice() {
-            [a, b] => Ok(Command::Mv {
-                from: (*a).to_string(),
-                to: (*b).to_string(),
-            }),
-            _ => Err(err("usage: mv <old> <new>")),
-        },
-        "ln" => match rest.as_slice() {
-            [t, l] => Ok(Command::Ln {
-                target: (*t).to_string(),
-                link: (*l).to_string(),
-            }),
-            _ => Err(err("usage: ln <target> <link>")),
-        },
-        "symlink" => match rest.as_slice() {
-            [t, l] => Ok(Command::Symlink {
-                target: (*t).to_string(),
-                link: (*l).to_string(),
-            }),
-            _ => Err(err("usage: symlink <target-path> <link>")),
-        },
-        "mknod" => parse_mknod(&rest),
-        "harvest" => Ok(Command::Harvest),
-        "whoami" => Ok(Command::Whoami),
-        "squash-test" | "squash" => match rest.as_slice() {
-            [] => Ok(Command::SquashTest(None)),
-            [p] => Ok(Command::SquashTest(Some((*p).to_string()))),
-            _ => Err(err("usage: squash-test [path]")),
-        },
-        "scan" => match rest.as_slice() {
-            [] => Ok(Command::Scan(None)),
-            [p] => Ok(Command::Scan(Some((*p).to_string()))),
-            _ => Err(err("usage: scan [path]")),
-        },
-        "find" => Ok(Command::Find(one(&rest)?)),
-        "snaffle" => Ok(Command::Snaffle(one(&rest)?)),
-        "help" | "?" => Ok(Command::Help),
-        "quit" | "exit" | "bye" => Ok(Command::Quit),
-        other => Err(err(format!("unknown command: {other}"))),
-    }
+    s.parse()
+        .map_err(|_| invalid(format!("{what} must be a number, got {s}")))
 }
 
-fn parse_owner(owner: &str) -> Result<(u32, Option<u32>), ParseError> {
-    match owner.split_once(':') {
-        None => Ok((
-            owner.parse().map_err(|_| err("uid must be a number"))?,
-            None,
-        )),
-        Some((u, g)) => Ok((
-            u.parse().map_err(|_| err("uid must be a number"))?,
-            Some(g.parse().map_err(|_| err("gid must be a number"))?),
-        )),
+/// 1–4 octal digits after an optional leading `0`, so at most `0o7777`.
+fn octal_mode(s: &str) -> Result<u32, ParseError> {
+    let digits = if s.len() > 1 {
+        s.strip_prefix('0').unwrap_or(s)
+    } else {
+        s
+    };
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    {
+        return Err(invalid(format!(
+            "mode must be 1-4 octal digits (at most 7777), got {s}"
+        )));
     }
+    u32::from_str_radix(digits, 8).map_err(|_| invalid(format!("bad mode {s}")))
 }
 
-fn parse_mknod(rest: &[&str]) -> Result<Command, ParseError> {
-    let (name, kind_args) = match rest {
-        [name, kind_args @ ..] => (*name, kind_args),
-        _ => return Err(err("usage: mknod <name> b|c <major> <minor> | p | s")),
+/// `uid`, `uid:gid`, `:gid` or `uid:`.
+fn owner(s: &str) -> Result<(Option<u32>, Option<u32>), ParseError> {
+    let (u, g) = match s.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (s, None),
     };
-    let (kind, spec) = match kind_args {
-        ["b", major, minor] => (
-            NodeKind::Block,
-            Some((parse_u32(major)?, parse_u32(minor)?)),
-        ),
-        ["c", major, minor] => (NodeKind::Char, Some((parse_u32(major)?, parse_u32(minor)?))),
-        ["p"] => (NodeKind::Fifo, None),
-        ["s"] => (NodeKind::Socket, None),
-        _ => return Err(err("usage: mknod <name> b|c <major> <minor> | p | s")),
-    };
-    Ok(Command::Mknod {
-        name: name.to_string(),
-        kind,
-        spec,
+    let uid = (!u.is_empty()).then(|| number(u, "uid")).transpose()?;
+    let gid = g
+        .filter(|g| !g.is_empty())
+        .map(|g| number(g, "gid"))
+        .transpose()?;
+    if uid.is_none() && gid.is_none() {
+        return Err(invalid("owner needs a uid, a gid or both"));
+    }
+    Ok((uid, gid))
+}
+
+fn bytes(s: &str) -> Result<u64, ParseError> {
+    parse_size(s).map_err(invalid)
+}
+
+fn walk_overrides(m: &Matched) -> Result<WalkOverrides, ParseError> {
+    let max_depth = m
+        .value("max-depth")
+        .map(|v| number::<usize>(v, "--max-depth"))
+        .transpose()?;
+    let max_files = m
+        .value("max-files")
+        .map(|v| {
+            NonZeroU64::new(number(v, "--max-files")?)
+                .ok_or_else(|| invalid("--max-files must be at least 1"))
+        })
+        .transpose()?;
+    Ok(WalkOverrides {
+        max_depth,
+        max_files,
     })
 }
 
-fn parse_u32(s: &str) -> Result<u32, ParseError> {
-    s.parse().map_err(|_| err("major/minor must be numbers"))
-}
-
-#[cfg(test)]
-mod tests {
+/// The `Spec::build` functions.
+pub(crate) mod build {
     use super::*;
 
-    #[test]
-    fn parses_open_and_aliases() {
-        assert_eq!(parse("open host1").unwrap(), Command::Open("host1".into()));
-        assert_eq!(parse("host host2").unwrap(), Command::Open("host2".into()));
+    type Built = Result<Command, ParseError>;
+
+    pub(crate) fn open(m: &mut Matched) -> Built {
+        Ok(Command::Open { host: m.required() })
     }
 
-    #[test]
-    fn parses_mount_umount() {
-        assert_eq!(
-            parse("mount /export").unwrap(),
-            Command::Mount("/export".into())
-        );
-        assert_eq!(parse("umount").unwrap(), Command::Umount);
+    pub(crate) fn mount(m: &mut Matched) -> Built {
+        Ok(Command::Mount {
+            export: m.required(),
+        })
     }
 
-    #[test]
-    fn parses_ls_with_and_without_flag_and_path() {
-        assert_eq!(
-            parse("ls").unwrap(),
-            Command::Ls {
-                long: false,
-                path: None
-            }
-        );
-        assert_eq!(
-            parse("ls -l").unwrap(),
-            Command::Ls {
-                long: true,
-                path: None
-            }
-        );
-        assert_eq!(
-            parse("ls -l sub").unwrap(),
-            Command::Ls {
-                long: true,
-                path: Some("sub".into())
-            }
-        );
-        assert_eq!(
-            parse("ls sub").unwrap(),
-            Command::Ls {
-                long: false,
-                path: Some("sub".into())
-            }
-        );
+    pub(crate) fn df(m: &mut Matched) -> Built {
+        Ok(Command::Df { path: m.next() })
     }
 
-    #[test]
-    fn parses_cd_pwd_lcd_stat_cat() {
-        assert_eq!(parse("cd /a/b").unwrap(), Command::Cd("/a/b".into()));
-        assert_eq!(parse("pwd").unwrap(), Command::Pwd);
-        assert_eq!(
-            parse("lcd /tmp").unwrap(),
-            Command::Lcd(Some("/tmp".into()))
-        );
-        assert_eq!(parse("lcd").unwrap(), Command::Lcd(None));
-        assert_eq!(parse("stat f").unwrap(), Command::Stat("f".into()));
-        assert_eq!(parse("cat f").unwrap(), Command::Cat("f".into()));
+    pub(crate) fn version(m: &mut Matched) -> Built {
+        let set = match m.next().as_deref() {
+            None => None,
+            Some("auto") => Some(NfsVersionPref::Auto),
+            Some("3") => Some(NfsVersionPref::V3),
+            Some("4") => Some(NfsVersionPref::V4),
+            Some(other) => {
+                return Err(invalid(format!(
+                    "version must be auto, 3 or 4, got {other}"
+                )));
+            }
+        };
+        Ok(Command::Version { set })
     }
 
-    #[test]
-    fn parses_get_one_and_two_args() {
-        assert_eq!(
-            parse("get remote").unwrap(),
-            Command::Get {
-                remote: "remote".into(),
-                local: None
-            }
-        );
-        assert_eq!(
-            parse("get remote local").unwrap(),
-            Command::Get {
-                remote: "remote".into(),
-                local: Some("local".into())
-            }
-        );
+    pub(crate) fn uid(m: &mut Matched) -> Built {
+        let first = m.required();
+        let second = m.next();
+        if first == "auto" {
+            let on = match second.as_deref() {
+                None => None,
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(other) => return Err(invalid(format!("expected on or off, got {other}"))),
+            };
+            return Ok(Command::UidAuto { on });
+        }
+        if second.is_some() {
+            return Err(invalid("too many arguments"));
+        }
+        Ok(Command::Uid {
+            uid: number(&first, "uid")?,
+        })
     }
 
-    #[test]
-    fn parses_handle_get_and_set() {
-        assert_eq!(parse("handle").unwrap(), Command::Handle(None));
-        assert_eq!(
-            parse("handle aabb01").unwrap(),
-            Command::Handle(Some("aabb01".into()))
-        );
+    pub(crate) fn gid(m: &mut Matched) -> Built {
+        Ok(Command::Gid {
+            gid: number(&m.required(), "gid")?,
+        })
     }
 
-    #[test]
-    fn parses_identity_and_misc() {
-        assert_eq!(parse("uid 1000").unwrap(), Command::Uid(1000));
-        assert_eq!(parse("gid 1000").unwrap(), Command::Gid(1000));
-        assert_eq!(parse("version 4").unwrap(), Command::Version(Some(4)));
-        assert_eq!(parse("version").unwrap(), Command::Version(None));
-        assert_eq!(parse("exports").unwrap(), Command::Exports);
-        assert_eq!(parse("df").unwrap(), Command::Df);
-        assert_eq!(parse("status").unwrap(), Command::Status);
-        assert_eq!(parse("help").unwrap(), Command::Help);
-        assert_eq!(parse("quit").unwrap(), Command::Quit);
-        assert_eq!(parse("exit").unwrap(), Command::Quit);
+    pub(crate) fn harvest(m: &mut Matched) -> Built {
+        Ok(Command::Harvest { path: m.next() })
     }
 
-    #[test]
-    fn blank_line_is_noop() {
-        assert_eq!(parse("   ").unwrap(), Command::Noop);
-        assert_eq!(parse("").unwrap(), Command::Noop);
+    pub(crate) fn squash_test(m: &mut Matched) -> Built {
+        Ok(Command::SquashTest {
+            path: m.next(),
+            no_write: m.flag("no-write"),
+        })
     }
 
-    #[test]
-    fn unknown_command_errors() {
-        assert!(parse("frobnicate x").is_err());
+    pub(crate) fn cd(m: &mut Matched) -> Built {
+        Ok(Command::Cd { path: m.next() })
     }
 
-    #[test]
-    fn missing_required_arg_errors() {
-        assert!(parse("mount").is_err());
-        assert!(parse("cd").is_err());
-        assert!(parse("uid").is_err());
-        assert!(parse("uid notanumber").is_err());
+    pub(crate) fn ls(m: &mut Matched) -> Built {
+        Ok(Command::Ls {
+            path: m.next(),
+            long: m.flag("long"),
+            human: m.flag("human"),
+        })
     }
 
-    #[test]
-    fn parses_put_rm_mkdir_rmdir() {
-        assert_eq!(
-            parse("put local.txt").unwrap(),
-            Command::Put {
-                local: "local.txt".into(),
-                remote: None
-            }
-        );
-        assert_eq!(
-            parse("put local.txt remote.txt").unwrap(),
-            Command::Put {
-                local: "local.txt".into(),
-                remote: Some("remote.txt".into())
-            }
-        );
-        assert_eq!(parse("rm f").unwrap(), Command::Rm("f".into()));
-        assert_eq!(parse("mkdir d").unwrap(), Command::Mkdir("d".into()));
-        assert_eq!(parse("rmdir d").unwrap(), Command::Rmdir("d".into()));
+    pub(crate) fn stat(m: &mut Matched) -> Built {
+        Ok(Command::Stat { path: m.required() })
     }
 
-    #[test]
-    fn parses_chmod_octal() {
-        assert_eq!(
-            parse("chmod 644 f").unwrap(),
-            Command::Chmod {
-                mode: 0o644,
-                path: "f".into()
-            }
-        );
-        assert_eq!(
-            parse("chmod 0755 d").unwrap(),
-            Command::Chmod {
-                mode: 0o755,
-                path: "d".into()
-            }
-        );
-        assert!(parse("chmod 999 f").is_err());
-        assert!(parse("chmod f").is_err());
+    pub(crate) fn readlink(m: &mut Matched) -> Built {
+        Ok(Command::Readlink { path: m.required() })
     }
 
-    #[test]
-    fn parses_chown_uid_and_uid_gid() {
-        assert_eq!(
-            parse("chown 1000 f").unwrap(),
-            Command::Chown {
-                uid: 1000,
-                gid: None,
-                path: "f".into()
-            }
-        );
-        assert_eq!(
-            parse("chown 1000:1000 f").unwrap(),
-            Command::Chown {
-                uid: 1000,
-                gid: Some(1000),
-                path: "f".into()
-            }
-        );
-        assert!(parse("chown x f").is_err());
+    pub(crate) fn handle(m: &mut Matched) -> Built {
+        Ok(Command::Handle { arg: m.next() })
     }
 
-    #[test]
-    fn parses_mv_ln_symlink() {
-        assert_eq!(
-            parse("mv a b").unwrap(),
-            Command::Mv {
-                from: "a".into(),
-                to: "b".into()
-            }
-        );
-        assert_eq!(
-            parse("ln target link").unwrap(),
-            Command::Ln {
-                target: "target".into(),
-                link: "link".into()
-            }
-        );
-        assert_eq!(
-            parse("symlink /etc/passwd link").unwrap(),
-            Command::Symlink {
-                target: "/etc/passwd".into(),
-                link: "link".into()
-            }
-        );
+    pub(crate) fn lcd(m: &mut Matched) -> Built {
+        Ok(Command::Lcd { dir: m.next() })
     }
 
-    #[test]
-    fn parses_identity_commands() {
-        assert_eq!(parse("harvest").unwrap(), Command::Harvest);
-        assert_eq!(parse("whoami").unwrap(), Command::Whoami);
-        assert_eq!(parse("squash-test").unwrap(), Command::SquashTest(None));
-        assert_eq!(
-            parse("squash-test /export/dir").unwrap(),
-            Command::SquashTest(Some("/export/dir".into()))
-        );
+    pub(crate) fn cat(m: &mut Matched) -> Built {
+        Ok(Command::Cat {
+            path: m.required(),
+            raw: m.flag("raw"),
+            max: m.value("max").map(bytes).transpose()?,
+        })
     }
 
-    #[test]
-    fn parses_uid_auto_subcommand() {
-        assert_eq!(parse("uid auto").unwrap(), Command::UidAuto(None));
-        assert_eq!(parse("uid auto on").unwrap(), Command::UidAuto(Some(true)));
-        assert_eq!(
-            parse("uid auto off").unwrap(),
-            Command::UidAuto(Some(false))
-        );
-        assert_eq!(parse("uid 1000").unwrap(), Command::Uid(1000));
-        assert!(parse("uid bogus").is_err());
-        assert!(parse("uid auto maybe").is_err());
+    pub(crate) fn get(m: &mut Matched) -> Built {
+        Ok(Command::Get {
+            remote: m.required(),
+            local: m.next(),
+            force: m.flag("force"),
+        })
     }
 
-    #[test]
-    fn parses_classifier_commands() {
-        assert_eq!(parse("scan").unwrap(), Command::Scan(None));
-        assert_eq!(
-            parse("scan sub").unwrap(),
-            Command::Scan(Some("sub".into()))
-        );
-        assert_eq!(
-            parse("find secret").unwrap(),
-            Command::Find("secret".into())
-        );
-        assert_eq!(
-            parse("find \\.env$").unwrap(),
-            Command::Find("\\.env$".into())
-        );
-        assert_eq!(parse("snaffle f").unwrap(), Command::Snaffle("f".into()));
-        assert!(parse("find").is_err());
-        assert!(parse("snaffle").is_err());
+    pub(crate) fn put(m: &mut Matched) -> Built {
+        Ok(Command::Put {
+            local: m.required(),
+            remote: m.next(),
+            force: m.flag("force"),
+        })
     }
 
-    #[test]
-    fn parses_mknod_variants() {
-        use crate::nfs::NodeKind;
-        assert_eq!(
-            parse("mknod dev b 8 0").unwrap(),
-            Command::Mknod {
-                name: "dev".into(),
-                kind: NodeKind::Block,
-                spec: Some((8, 0))
+    pub(crate) fn rm(m: &mut Matched) -> Built {
+        Ok(Command::Rm { path: m.required() })
+    }
+
+    pub(crate) fn mkdir(m: &mut Matched) -> Built {
+        Ok(Command::Mkdir { path: m.required() })
+    }
+
+    pub(crate) fn rmdir(m: &mut Matched) -> Built {
+        Ok(Command::Rmdir { path: m.required() })
+    }
+
+    pub(crate) fn chmod(m: &mut Matched) -> Built {
+        let mode = octal_mode(&m.required())?;
+        Ok(Command::Chmod {
+            mode,
+            path: m.required(),
+        })
+    }
+
+    pub(crate) fn chown(m: &mut Matched) -> Built {
+        let (uid, gid) = owner(&m.required())?;
+        Ok(Command::Chown {
+            uid,
+            gid,
+            path: m.required(),
+        })
+    }
+
+    pub(crate) fn mv(m: &mut Matched) -> Built {
+        Ok(Command::Mv {
+            from: m.required(),
+            to: m.required(),
+            force: m.flag("force"),
+        })
+    }
+
+    pub(crate) fn ln(m: &mut Matched) -> Built {
+        Ok(Command::Ln {
+            target: m.required(),
+            link: m.required(),
+        })
+    }
+
+    pub(crate) fn symlink(m: &mut Matched) -> Built {
+        Ok(Command::Symlink {
+            target: m.required(),
+            link: m.required(),
+        })
+    }
+
+    pub(crate) fn mknod(m: &mut Matched) -> Built {
+        let name = m.required();
+        let kind = m.required();
+        let major = m.next();
+        let minor = m.next();
+        let device = |kind| -> Built {
+            let (Some(major), Some(minor)) = (&major, &minor) else {
+                return Err(invalid("b and c need <maj> <min>"));
+            };
+            Ok(Command::Mknod {
+                name: name.clone(),
+                kind,
+                spec: Some((number(major, "major")?, number(minor, "minor")?)),
+            })
+        };
+        let plain = |kind| -> Built {
+            if major.is_some() {
+                return Err(invalid("p and s take no device numbers"));
             }
-        );
-        assert_eq!(
-            parse("mknod dev c 1 3").unwrap(),
-            Command::Mknod {
-                name: "dev".into(),
-                kind: NodeKind::Char,
-                spec: Some((1, 3))
-            }
-        );
-        assert_eq!(
-            parse("mknod pipe p").unwrap(),
-            Command::Mknod {
-                name: "pipe".into(),
-                kind: NodeKind::Fifo,
-                spec: None
-            }
-        );
-        assert!(parse("mknod dev b 8").is_err());
-        assert!(parse("mknod dev x 1 2").is_err());
+            Ok(Command::Mknod {
+                name: name.clone(),
+                kind,
+                spec: None,
+            })
+        };
+        match kind.as_str() {
+            "b" => device(NodeKind::Block),
+            "c" => device(NodeKind::Char),
+            "p" => plain(NodeKind::Fifo),
+            "s" => plain(NodeKind::Socket),
+            other => Err(invalid(format!("type must be b, c, p or s, got {other}"))),
+        }
+    }
+
+    pub(crate) fn scan(m: &mut Matched) -> Built {
+        Ok(Command::Scan {
+            path: m.next(),
+            record: m.flag("record"),
+            verbose: m.flag("verbose"),
+            limits: walk_overrides(m)?,
+        })
+    }
+
+    pub(crate) fn find(m: &mut Matched) -> Built {
+        let kind = match m.value("type") {
+            None => None,
+            Some("f") => Some(EntryKind::File),
+            Some("d") => Some(EntryKind::Dir),
+            Some("l") => Some(EntryKind::Link),
+            Some(other) => return Err(invalid(format!("-t must be f, d or l, got {other}"))),
+        };
+        let pattern = m.required();
+        regex::Regex::new(&pattern).map_err(|e| invalid(format!("invalid regex: {e}")))?;
+        Ok(Command::Find {
+            pattern,
+            path: m.next(),
+            full_path: m.flag("full-path"),
+            kind,
+            limits: walk_overrides(m)?,
+        })
+    }
+
+    pub(crate) fn snaffle(m: &mut Matched) -> Built {
+        Ok(Command::Snaffle { path: m.required() })
+    }
+
+    pub(crate) fn help(m: &mut Matched) -> Built {
+        let topic = m.next();
+        if let Some(t) = &topic
+            && spec::lookup(t).is_none()
+        {
+            let hint =
+                spec::closest(t).map_or_else(String::new, |c| format!(" (did you mean {c}?)"));
+            return Err(ParseError(format!("no such command: {}{hint}", escape(t))));
+        }
+        Ok(Command::Help { topic })
     }
 }

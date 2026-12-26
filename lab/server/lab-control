@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Extension `control`: restarts the NFS service when a lab test asks.
+# usage: lab-control DIR kernel|ganesha
+# A test writes DIR/request-ID holding the outage in whole seconds. This stops the NFS
+# service, waits out the outage, starts it again, waits until NFSv3 and MOUNT answer, and
+# then creates DIR/done-ID.
+set -euo pipefail
+dir=${1:?usage: lab-control DIR kernel|ganesha}
+kind=${2:?usage: lab-control DIR kernel|ganesha}
+case $kind in kernel | ganesha) ;; *) echo "lab-control: unknown kind $kind" >&2; exit 2 ;; esac
+
+stop() {
+    case $kind in
+        kernel) rpc.nfsd 0 ;;
+        ganesha)
+            # The entrypoint starts ganesha again once /run/lab-restart is gone.
+            touch /run/lab-restart
+            local pid
+            pid=$(cat /run/ganesha.pid)
+            kill -KILL "$pid"
+            while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+            ;;
+    esac
+}
+
+start() {
+    case $kind in
+        kernel) rpc.nfsd ;;
+        ganesha) rm -f /run/lab-restart ;;
+    esac
+    until rpcinfo -T tcp 127.0.0.1 nfs 3 >/dev/null 2>&1 &&
+        showmount -e 127.0.0.1 >/dev/null 2>&1; do
+        sleep 0.2
+    done
+}
+
+rm -rf "$dir"
+install -d -m 0777 "$dir"
+shopt -s nullglob
+while :; do
+    for req in "$dir"/request-*; do
+        id=${req##*/request-}
+        secs=$(<"$req")
+        rm -f "$req"
+        [[ $secs =~ ^[0-9]+$ ]] || { echo "lab-control: bad request $id: $secs" >&2; continue; }
+        echo "lab-control: restarting $kind nfs (${secs}s outage, request $id)"
+        stop
+        sleep "$secs"
+        start
+        echo "lab-control: $kind nfs back (request $id)"
+        touch "$dir/done-$id"
+    done
+    sleep 0.2
+done

@@ -1,19 +1,30 @@
 {% extends "base.html" %}
+{% import "partials/_macros.html" as m %}
 {% block title %}Hosts — Niffler{% endblock %}
 {% block content %}
-<h1 class="page-title">Hosts</h1>
+<div class="page-head">
+    <h1 class="page-title">Hosts</h1>
+    {% call m::scope_form("/hosts", scope.options) %}{% endcall %}
+</div>
+{% call m::scope_banner(scope) %}{% endcall %}
 
 {% if hosts.is_empty() %}
 <div class="empty-state">No hosts found</div>
 {% else %}
 {% for h in hosts %}
 <div class="host-group">
-    <div class="host-group-header" data-host="{{ h.host }}" onclick="toggleHost(this)">
-        <span class="host-chevron">&#9656;</span>
-        <span class="host-group-name">{{ h.host }}</span>
-        <span class="host-group-count">{{ h.count }} finding{% if h.count != 1 %}s{% endif %}</span>
+    <div class="host-group-head">
+        <button type="button" class="host-group-header" data-action="host" data-host="{{ h.host }}"
+            aria-expanded="false" aria-controls="{{ h.dom_id }}"
+            hx-get="{{ h.exports_url }}" hx-trigger="niffler:load" hx-target="#{{ h.dom_id }}" hx-swap="innerHTML" hx-sync="this:drop">
+            <span class="host-chevron" aria-hidden="true">&#9656;</span>
+            <span class="host-group-name">{{ h.host }}</span>
+            <span class="host-group-exports">{{ h.exports }} export{% if h.exports != 1 %}s{% endif %}</span>
+            {% for b in h.badges %}{% call m::badge_note(b, "scan-status status") %}{% endcall %}{% endfor %}
+        </button>
+        <a class="host-group-count" href="{{ h.findings_href }}">{{ h.count }} finding{% if h.count != 1 %}s{% endif %}</a>
     </div>
-    <div class="host-exports"></div>
+    <div class="host-exports" id="{{ h.dom_id }}" hidden></div>
 </div>
 {% endfor %}
 {% endif %}

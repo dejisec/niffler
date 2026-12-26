@@ -47,3 +47,13 @@ patterns = ["Makefile", "Rakefile", "Vagrantfile", "Jenkinsfile", "Procfile"]
 action = "Snaffle"
 triage = "Green"
 description = "Build and orchestration files -- reveal infrastructure details"
+
+[[rules]]
+name = "EnvTemplateFiles"
+scope = "FileEnumeration"
+match_location = "FileName"
+match_type = "Regex"
+patterns = ['\.env[._](example|sample|template|dist)$']
+action = "Snaffle"
+triage = "Green"
+description = "Environment variable templates -- informational: list the variables an app expects, usually with placeholder values"

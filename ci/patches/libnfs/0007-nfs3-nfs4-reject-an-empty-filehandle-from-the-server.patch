@@ -1,0 +1,242 @@
+From 3fb4f2a299cef533115d1658fe8261144b2f3e18 Mon Sep 17 00:00:00 2001
+From: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+Date: Wed, 25 Nov 2026 07:09:11 +1000
+Subject: nfs3, nfs4: reject an empty filehandle from the server
+
+A zero length nfs_fh3, fhandle3 or nfs_fh4 decodes with a NULL value
+pointer. The client then did malloc(0) and memcpy(dst, NULL, 0) and
+handed out an nfsfh, or set a root filehandle, with nothing in it, which
+the server can only answer with BADHANDLE later. Linux rejects empty
+filehandles in its XDR decoders; do the same at the points where the
+client keeps a filehandle from a reply, and fail with -EIO:
+
+- NFSv3: LOOKUP during a path walk, the MNT root handle, nested mounts
+  and CREATE.
+- NFSv4: every GETFH result, through a new nfs4_find_getfh() that also
+  replaces the five copies of the nfs4_find_op(OP_GETFH) lookup.
+
+An empty utf8string has the same NULL pointer, so the READLINK target and
+READDIR entry names are now strdup("") instead of strndup(NULL, 0).
+
+CREATE3 may legally leave out the filehandle (handle_follows == FALSE);
+nfs3_create_1_cb() never checked that and returned an empty handle. It
+now fails with -EIO; falling back to a LOOKUP is left for later.
+
+Found by libnfs_client_ops_fuzzer under UBSan.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+---
+ lib/nfs_v3.c | 30 ++++++++++++++++++++++++++++
+ lib/nfs_v4.c | 56 +++++++++++++++++++++++++++++++++++-----------------
+ 2 files changed, 68 insertions(+), 18 deletions(-)
+
+diff --git a/lib/nfs_v3.c b/lib/nfs_v3.c
+index b9a9289..2616e32 100644
+--- a/lib/nfs_v3.c
++++ b/lib/nfs_v3.c
+@@ -146,6 +146,19 @@ check_nfs3_error(struct nfs_context *nfs, int status,
+ 	return 0;
+ }
+ 
++static int
++nfs3_empty_fh(struct nfs_context *nfs, struct nfs_cb_data *data,
++              u_int len)
++{
++	if (len != 0) {
++		return 0;
++	}
++	nfs_set_error(nfs, "Server returned an empty filehandle.");
++	data->cb(-EIO, nfs, nfs_get_error(nfs), data->private_data);
++	free_nfs_cb_data(data);
++	return 1;
++}
++
+ static int nfs3_lookup_path_async_internal(struct nfs_context *nfs,
+                                            struct nfs_attr *attr,
+                                            struct nfs_cb_data *data,
+@@ -314,6 +327,9 @@ nfs3_lookup_path_1_cb(struct rpc_context *rpc, int status, void *command_data,
+ 	 */
+         fh.val = res->LOOKUP3res_u.resok.object.data.data_val;
+         fh.len = res->LOOKUP3res_u.resok.object.data.data_len;
++	if (nfs3_empty_fh(nfs, data, fh.len)) {
++		return;
++	}
+ 	nfs3_lookup_path_async_internal(nfs, &attr, data, &fh);
+ }
+ 
+@@ -836,6 +852,11 @@ nfs3_mount_4_cb(struct rpc_context *rpc, int status, void *command_data,
+ 		md_cb->error = mountstat3_to_errno(res->fhs_status);
+ 		goto finished;
+ 	}
++	if (res->mountres3_u.mountinfo.fhandle.fhandle3_len == 0) {
++		nfs_set_error(nfs, "Server returned an empty filehandle.");
++		md_cb->error = -EIO;
++		goto finished;
++	}
+ 
+ 	mnt = malloc(sizeof(*mnt));
+ 	if (mnt == NULL) {
+@@ -1059,6 +1080,10 @@ nfs3_mount_2_cb(struct rpc_context *rpc, int status, void *command_data,
+ 		return;
+ 	}
+ 
++	if (nfs3_empty_fh(nfs, data,
++	                  res->mountres3_u.mountinfo.fhandle.fhandle3_len)) {
++		return;
++	}
+ 	nfs->nfsi->rootfh.len = res->mountres3_u.mountinfo.fhandle.fhandle3_len;
+ 	nfs->nfsi->rootfh.val = malloc(nfs->nfsi->rootfh.len);
+ 	if (nfs->nfsi->rootfh.val == NULL) {
+@@ -4958,6 +4983,11 @@ nfs3_create_1_cb(struct rpc_context *rpc, int status, void *command_data,
+ 		return;
+ 	}
+ 
++	if (nfs3_empty_fh(nfs, data,
++	                  res->CREATE3res_u.resok.obj.post_op_fh3_u.handle.data.data_len)) {
++		return;
++	}
++
+ 	nfsfh = calloc(1, sizeof(struct nfsfh));
+ 	if (nfsfh == NULL) {
+ 		nfs_set_error(nfs, "NFS: Failed to allocate nfsfh structure");
+diff --git a/lib/nfs_v4.c b/lib/nfs_v4.c
+index 6647732..6e5b2b7 100644
+--- a/lib/nfs_v4.c
++++ b/lib/nfs_v4.c
+@@ -442,6 +442,27 @@ nfs4_find_op(struct nfs_context *nfs, struct nfs4_cb_data *data,
+         return i;
+ }
+ 
++static GETFH4resok *
++nfs4_find_getfh(struct nfs_context *nfs, struct nfs4_cb_data *data,
++                COMPOUND4res *res)
++{
++        GETFH4resok *resok;
++        int i;
++
++        if ((i = nfs4_find_op(nfs, data, res, OP_GETFH, "GETFH")) < 0) {
++                return NULL;
++        }
++        resok = &res->resarray.resarray_val[i].nfs_resop4_u.opgetfh.GETFH4res_u.resok4;
++        if (resok->object.nfs_fh4_len == 0) {
++                nfs_set_error(nfs, "Server returned an empty filehandle.");
++                data->cb(-EIO, nfs, nfs_get_error(nfs), data->private_data);
++                free_nfs4_cb_data(data);
++                return NULL;
++        }
++
++        return resok;
++}
++
+ static uint64_t
+ nfs_hton64(uint64_t val)
+ {
+@@ -2118,10 +2139,9 @@ nfs4_mount_4_cb(struct rpc_context *rpc, int status, void *command_data,
+                 return;
+         }
+ 
+-        if ((i = nfs4_find_op(nfs, data, res, OP_GETFH, "GETFH")) < 0) {
++        if ((gfhresok = nfs4_find_getfh(nfs, data, res)) == NULL) {
+                 return;
+         }
+-        gfhresok = &res->resarray.resarray_val[i].nfs_resop4_u.opgetfh.GETFH4res_u.resok4;
+ 
+         nfs->nfsi->rootfh.len = gfhresok->object.nfs_fh4_len;
+         nfs->nfsi->rootfh.val = malloc(nfs->nfsi->rootfh.len);
+@@ -3073,11 +3093,9 @@ nfs4_open_cb(struct rpc_context *rpc, int status, void *command_data,
+                 return;
+         }
+ 
+-        /* Parse GetFH */
+-        if ((i = nfs4_find_op(nfs, data, res, OP_GETFH, "GETFH")) < 0) {
++        if ((gresok = nfs4_find_getfh(nfs, data, res)) == NULL) {
+                 return;
+         }
+-        gresok = &res->resarray.resarray_val[i].nfs_resop4_u.opgetfh.GETFH4res_u.resok4;
+ 
+         fh = calloc(1, sizeof(*fh));
+         if (fh == NULL) {
+@@ -3947,8 +3965,12 @@ nfs4_readlink_cb(struct rpc_context *rpc, int status, void *command_data,
+ 
+         rlresok = &res->resarray.resarray_val[i].nfs_resop4_u.opreadlink.READLINK4res_u.resok4;
+ 
+-        target = strndup(rlresok->link.utf8string_val,
+-                         rlresok->link.utf8string_len);
++        if (rlresok->link.utf8string_len == 0) {
++                target = strdup("");
++        } else {
++                target = strndup(rlresok->link.utf8string_val,
++                                 rlresok->link.utf8string_len);
++        }
+         if (target == NULL) {
+                 data->cb(-ENOMEM, nfs, "Failed to allocate memory",
+                          data->private_data);
+@@ -4251,7 +4273,6 @@ nfs4_link_1_cb(struct rpc_context *rpc, int status, void *command_data,
+         struct nfs_context *nfs = data->nfs;
+         COMPOUND4res *res = command_data;
+         GETFH4resok *gfhresok;
+-        int i;
+         struct nfsfh *fh;
+ 
+         assert(rpc->magic == RPC_CONTEXT_MAGIC);
+@@ -4260,10 +4281,9 @@ nfs4_link_1_cb(struct rpc_context *rpc, int status, void *command_data,
+                 return;
+         }
+ 
+-        if ((i = nfs4_find_op(nfs, data, res, OP_GETFH, "GETFH")) < 0) {
++        if ((gfhresok = nfs4_find_getfh(nfs, data, res)) == NULL) {
+                 return;
+         }
+-        gfhresok = &res->resarray.resarray_val[i].nfs_resop4_u.opgetfh.GETFH4res_u.resok4;
+ 
+         /* oldpath fh */
+         fh = calloc(1, sizeof(*fh));
+@@ -4383,7 +4403,6 @@ nfs4_rename_1_cb(struct rpc_context *rpc, int status, void *command_data,
+         struct nfs_context *nfs = data->nfs;
+         COMPOUND4res *res = command_data;
+         GETFH4resok *gfhresok;
+-        int i;
+         struct nfsfh *fh;
+ 
+         assert(rpc->magic == RPC_CONTEXT_MAGIC);
+@@ -4392,10 +4411,9 @@ nfs4_rename_1_cb(struct rpc_context *rpc, int status, void *command_data,
+                 return;
+         }
+ 
+-        if ((i = nfs4_find_op(nfs, data, res, OP_GETFH, "GETFH")) < 0) {
++        if ((gfhresok = nfs4_find_getfh(nfs, data, res)) == NULL) {
+                 return;
+         }
+-        gfhresok = &res->resarray.resarray_val[i].nfs_resop4_u.opgetfh.GETFH4res_u.resok4;
+ 
+         /* newpath fh */
+         fh = calloc(1, sizeof(*fh));
+@@ -4686,8 +4704,12 @@ nfs4_parse_readdir(struct nfs_context *nfs, struct nfs4_cb_data *data,
+ 		 * name in the reply. Every other user of a utf8string in this
+ 		 * tree already respects the length; this one did not.
+ 		 */
+-		nfsdirent->name = strndup(e->name.utf8string_val,
+-		                          e->name.utf8string_len);
++		if (e->name.utf8string_len == 0) {
++			nfsdirent->name = strdup("");
++		} else {
++			nfsdirent->name = strndup(e->name.utf8string_val,
++			                          e->name.utf8string_len);
++		}
+ 		if (nfsdirent->name == NULL) {
+                         nfs_set_error(nfs, "Out of memory.");
+                         data->cb(-ENOMEM, nfs, nfs_get_error(nfs),
+@@ -4807,11 +4829,9 @@ nfs4_opendir_cb(struct rpc_context *rpc, int status, void *command_data,
+                 return;
+         }
+ 
+-        /* Parse GetFH */
+-        if ((i = nfs4_find_op(nfs, data, res, OP_GETFH, "GETFH")) < 0) {
++        if ((gresok = nfs4_find_getfh(nfs, data, res)) == NULL) {
+                 return;
+         }
+-        gresok = &res->resarray.resarray_val[i].nfs_resop4_u.opgetfh.GETFH4res_u.resok4;
+ 
+         fh = calloc(1, sizeof(*fh));
+         if (fh == NULL) {

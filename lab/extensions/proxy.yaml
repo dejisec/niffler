@@ -1,0 +1,51 @@
+# A SOCKS5 proxy on both networks and a server reachable only through it.
+# Runners are never attached to `isolated`, so reaching NFS_TEST_PROXY_ONLY_HOST or
+# resolving NFS_TEST_PROXY_ONLY_HOSTNAME proves the tunnel and remote DNS.
+
+x-isolated-server: &isolated-server
+  privileged: true
+  volumes: ["srv-isolated:/srv"]
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/lab-ready"]
+    interval: 2s
+    timeout: 5s
+    retries: 90
+  networks:
+    isolated:
+      ipv4_address: ${LAB_ISOLATED_NET:-172.29.54}.10
+      aliases: [nfs-isolated]
+
+x-proxy-env: &proxy-env
+  NFS_TEST_PROXY: socks5://${LAB_NET:-172.29.53}.30:1080
+  NFS_TEST_PROXY_ONLY_HOST: ${LAB_ISOLATED_NET:-172.29.54}.10
+  NFS_TEST_PROXY_ONLY_HOSTNAME: nfs-isolated
+
+services:
+  socks5:
+    profiles: [peers]
+    build: { context: proxy }
+    image: niffler-lab/socks5:dev
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "1080"]
+      interval: 1s
+      retries: 20
+    networks:
+      lab:
+        ipv4_address: ${LAB_NET:-172.29.53}.30
+      isolated:
+        ipv4_address: ${LAB_ISOLATED_NET:-172.29.54}.30
+  nfs-isolated-kernel:
+    <<: *isolated-server
+    profiles: [kernel]
+    build: { context: server, dockerfile: kernel.Dockerfile }
+    image: niffler-lab/nfs-kernel:dev
+  nfs-isolated-ganesha:
+    <<: *isolated-server
+    profiles: [ganesha]
+    build: { context: server, dockerfile: ganesha.Dockerfile }
+    image: niffler-lab/nfs-ganesha:dev
+  runner:
+    environment: *proxy-env
+
+volumes:
+  srv-isolated:

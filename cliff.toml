@@ -1,11 +1,21 @@
+# git-cliff only cross-checks the curated CHANGELOG.md; release notes come from CHANGELOG.md
+# (ci/release-notes.sh).
 [changelog]
 header = ""
 
+# group_by sorts by key, so the <!-- NN --> prefixes fix the section order; striptags removes them.
 body = """
+{%- set breaking = commits | filter(attribute="breaking", value=true) -%}
+{% if breaking | length > 0 %}
+### Breaking changes
+{% for commit in breaking %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.breaking_description | default(value=commit.message) | upper_first }} ([{{ commit.id | truncate(length=7, end="") }}](https://github.com/dejisec/niffler/commit/{{ commit.id }}))
+{%- endfor %}
+{% endif %}
 {% for group, commits in commits | group_by(attribute="group") %}
-### {{ group | upper_first }}
+### {{ group | striptags | trim | upper_first }}
 {% for commit in commits %}
-- {{ commit.message | upper_first }} ([{{ commit.id | truncate(length=7, end="") }}](https://github.com/dejisec/niffler/commit/{{ commit.id }}))
+- {% if commit.breaking %}**BREAKING** {% endif %}{{ commit.message | upper_first }} ([{{ commit.id | truncate(length=7, end="") }}](https://github.com/dejisec/niffler/commit/{{ commit.id }}))
 {%- endfor %}
 {% endfor %}
 {% if previous.version and version -%}
@@ -21,22 +31,25 @@ trim = true
 conventional_commits = true
 filter_unconventional = false
 filter_commits = false
-tag_pattern = "v[0-9]*"
+# A regex, so it must be anchored: "v[0-9]*" made any tag containing a "v" (dev-preview,
+# nightly-v) a release boundary. Pre-release tags are not boundaries either.
+tag_pattern = "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+protect_breaking_commits = true
 sort_commits = "newest"
 
 commit_parsers = [
     { message = "^chore\\(release\\)", skip = true },
     { message = "^chore\\(version\\)", skip = true },
     { message = "^chore: release", skip = true },
-    { message = "^feat", group = "Features" },
-    { message = "^fix", group = "Bug Fixes" },
-    { message = "^perf", group = "Performance" },
-    { message = "^refactor", group = "Refactoring" },
-    { message = "^docs", group = "Documentation" },
-    { message = "^test", group = "Testing" },
-    { message = "^style", group = "Styling" },
-    { message = "^ci", group = "CI/CD" },
-    { message = "^build", group = "Build" },
-    { message = "^chore", group = "Miscellaneous" },
-    { message = ".*", group = "Miscellaneous" },
+    { message = "^feat", group = "<!-- 01 -->Features" },
+    { message = "^fix", group = "<!-- 02 -->Bug Fixes" },
+    { message = "^perf", group = "<!-- 03 -->Performance" },
+    { message = "^refactor", group = "<!-- 04 -->Refactoring" },
+    { message = "^docs", group = "<!-- 05 -->Documentation" },
+    { message = "^test", group = "<!-- 06 -->Testing" },
+    { message = "^build", group = "<!-- 07 -->Build" },
+    { message = "^ci", group = "<!-- 08 -->CI/CD" },
+    { message = "^style", group = "<!-- 09 -->Styling" },
+    { message = "^chore", group = "<!-- 10 -->Miscellaneous" },
+    { message = ".*", group = "<!-- 10 -->Miscellaneous" },
 ]

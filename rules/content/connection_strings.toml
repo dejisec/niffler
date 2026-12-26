@@ -4,41 +4,23 @@ scope = "ContentsEnumeration"
 match_location = "FileContentAsString"
 match_type = "Regex"
 patterns = [
-    "(?i)mysql://[^\\s\"']{10,}",
-    "(?i)postgres(ql)?://[^\\s\"']{10,}",
-    "(?i)mongodb(\\+srv)?://[^\\s\"']{10,}",
-    "(?i)redis://[^\\s\"']{10,}",
-    "(?i)amqp://[^\\s\"']{10,}",
-    "(?i)mssql://[^\\s\"']{10,}",
-    "(?i)ldap(s)?://[^\\s\"']{10,}",
-
-    # Only match DSN when credentials are co-located in the same connection string
-    '(?i)DSN\s*=\s*[^\s;]{4,}\s*;\s*(?:UID|User\s*ID|PWD|Password)\s*=',
-    '(?i)Data\s+Source\s*=\s*[^\s;]{4,}\s*;\s*(?:User\s*ID|UID|Password|PWD)\s*=',
+    '(?i)\b[a-z][a-z0-9+.-]{1,20}://(?P<user>[^:/?#\s@"\x27<>]*):(?P<secret>[^@/?#\s"\x27<>]{3,})@[^/?#\s"\x27<>]{2,}',
+    '(?i)\bjdbc:oracle:thin:(?P<user>[^/@\s"\x27:]+)/(?P<secret>[^@\s"\x27]{3,})@',
 ]
 action = "Snaffle"
 triage = "Red"
 skip_comments = true
-exclude_patterns = [
-    '(?i)(example\.com|localhost:0000|your.?host|CHANGE.?ME|placeholder)',
-    '(?i)localhost[:/]',
-    '(?i)xmlns[.:]',
-    '(?i)noNamespaceSchemaLocation',
-
-    # Format-string placeholders (message catalogs)
-    '%[sdiuxX]',
-    '\{[0-9]+\}',
-
-    # Example/doc host patterns
-    '(?i)myoid\.us\.oracle\.com',
-    '(?i)(foo|bar|baz|example|sample)\.(com|org|local)',
+exclude_values = [
+    '(?i)^(?:password|passwd|pass|pwd|secret|changeme|example|sample|test|xxx+|\*+|<[^>]*>)$',
+    '^[$%{<]',
+    '(?i)example|placeholder|your[_-]?pass',
 ]
+exclude_lines = ['(?i)@(?:[\w-]+\.)*(?:example|sample|foo|bar|baz)\.(?:com|org|net|local)\b']
 exclude_file_paths = [
-    '(?i)\.(pod|[1-9]|htm|html|msg|xsl|trc)$',
+    '(?i)\.(?:pod|htm|html|msg|xsl|trc)$',
     '(?i)/perl/man/',
     '(?i)/network/tools/help/',
     '(?i)/odbc/help/',
 ]
-max_size = 1048576
 context_bytes = 200
-description = "Database and service connection strings with embedded credentials"
+description = "URLs and JDBC thin strings with embedded user:password credentials"

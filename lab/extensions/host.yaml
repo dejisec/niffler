@@ -1,0 +1,14 @@
+# Publishes the main server on 127.0.0.1 for the manual macOS-artifact check
+# (CONTRIBUTING "Releasing"). Unset variables give ephemeral host ports, so normal lab runs
+# never collide with a host's own rpcbind or nfsd.
+x-host-ports: &host-ports
+  ports:
+    - "127.0.0.1:${LAB_HOST_RPCBIND_PORT:-}:111"
+    - "127.0.0.1:${LAB_HOST_NFS_PORT:-}:2049"
+    - "127.0.0.1:${LAB_HOST_MOUNTD_PORT:-}:20048"
+
+services:
+  nfs-kernel:
+    <<: *host-ports
+  nfs-ganesha:
+    <<: *host-ports

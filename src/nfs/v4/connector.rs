@@ -1,158 +1,167 @@
-//! NFSv4 connection factory using libnfs.
+//! Opens NFSv4 sessions: dial the server through a relay, start a worker, mount with the
+//! minor-version ladder.
 
 use std::ffi::CString;
-use std::os::raw::c_int;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 
+use dashmap::DashMap;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+use super::ops::Nfs4Ops;
+use super::relay::{self, listing_budget};
+use super::session::{self, CONNECT_RPCS, Params, Relayed};
+use super::sys;
+use super::worker::{GLOBAL_SLOTS, Kill, Worker, c_budget};
 use crate::nfs::auth::AuthCreds;
-use crate::nfs::connector;
 use crate::nfs::connector::NfsConnector;
-use crate::nfs::errors::NfsError;
+use crate::nfs::error::{NfsError, NfsResult};
+use crate::nfs::net::{Host, Net};
 use crate::nfs::ops::NfsOps;
-use crate::nfs::types::NfsVersion;
+use crate::nfs::types::{NfsVersion, unescape};
 
-use super::ffi::{
-    LibnfsContext, get_libnfs_error, map_libnfs_error, nfs_mount, nfs_set_auxiliary_gids,
-    nfs_set_gid, nfs_set_uid, nfs_set_version,
-};
-use super::ops::{Nfs4Ops, path_to_nfsfh};
+const GLOBAL_LISTINGS: usize = 16;
+const HOST_LISTINGS: usize = crate::nfs::V4_LISTING_PERMITS_PER_HOST;
+const NFS_PORT: u16 = 2049;
 
-/// NFSv4 connection factory using libnfs.
-///
-/// Implements `NfsConnector` (Send + Sync). Each call to `connect()` creates
-/// an independent libnfs context with the specified credentials.
-pub struct Nfs4Connector {
-    max_dir_entries: usize,
+/// Whole-directory listings hold libnfs's entire reply in memory, so few run at once.
+pub(crate) struct ListingPermits {
+    global: Arc<Semaphore>,
+    per_host: DashMap<Host, Arc<Semaphore>>,
 }
 
-impl Default for Nfs4Connector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Nfs4Connector {
-    #[must_use]
-    pub fn new() -> Self {
+impl ListingPermits {
+    fn new() -> Self {
         Self {
-            max_dir_entries: crate::nfs::ops::DEFAULT_MAX_DIR_ENTRIES,
+            global: Arc::new(Semaphore::new(GLOBAL_LISTINGS)),
+            per_host: DashMap::new(),
         }
     }
 
-    /// Set the per-directory entry cap applied during `readdirplus` (0 = unlimited).
-    #[must_use]
-    pub fn with_max_dir_entries(mut self, max_dir_entries: usize) -> Self {
-        self.max_dir_entries = max_dir_entries;
-        self
+    pub(crate) async fn acquire(
+        &self,
+        host: &Host,
+        wait: Duration,
+    ) -> NfsResult<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let per_host = Arc::clone(
+            self.per_host
+                .entry(host.clone())
+                .or_insert_with(|| Arc::new(Semaphore::new(HOST_LISTINGS)))
+                .value(),
+        );
+        let both = async {
+            let h = per_host.acquire_owned().await;
+            let g = Arc::clone(&self.global).acquire_owned().await;
+            h.and_then(|h| g.map(|g| (h, g)))
+        };
+        match tokio::time::timeout(wait, both).await {
+            Ok(Ok(permits)) => Ok(permits),
+            Ok(Err(_)) => Err(NfsError::Internal("listing permits closed".into())),
+            Err(_) => Err(NfsError::LocalResource("listing permits exhausted".into())),
+        }
+    }
+}
+
+/// Minor versions that worked are remembered per host, so the ladder runs once.
+pub(crate) struct Nfs4Connector {
+    net: Arc<Net>,
+    minors: DashMap<Host, u8>,
+    permits: Arc<ListingPermits>,
+    live: Arc<AtomicUsize>,
+}
+
+impl Nfs4Connector {
+    pub(crate) fn new(net: Arc<Net>) -> Self {
+        Self {
+            net,
+            minors: DashMap::new(),
+            permits: Arc::new(ListingPermits::new()),
+            live: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_workers(&self) -> usize {
+        self.live.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
 #[async_trait::async_trait]
 impl NfsConnector for Nfs4Connector {
-    // Wrap all FFI calls in connect() inside spawn_blocking to avoid
-    // blocking the tokio async runtime with synchronous libnfs network I/O.
+    fn version(&self) -> NfsVersion {
+        NfsVersion::V4
+    }
+
     async fn connect(
         &self,
         host: &str,
         export: &str,
         creds: &AuthCreds,
-    ) -> connector::Result<Box<dyn NfsOps>> {
-        let host = host.to_string();
-        let export = export.to_string();
-        let creds = creds.clone();
-        let max_dir_entries = self.max_dir_entries;
-
-        tokio::task::spawn_blocking(move || {
-            let mut ctx = LibnfsContext::new()?;
-            let ptr = ctx.as_ptr();
-
-            // SAFETY: ptr is a valid, non-null libnfs context from LibnfsContext::new().
-            unsafe {
-                nfs_set_version(ptr, 4);
-            }
-
-            // Set credentials BEFORE mount (invariant #4)
-            // SAFETY: ptr is valid. UID/GID are simple integer values.
-            unsafe {
-                nfs_set_uid(ptr, creds.uid as c_int);
-                nfs_set_gid(ptr, creds.gid as c_int);
-            }
-
-            if !creds.aux_gids.is_empty() {
-                let mut gids: Vec<u32> = creds.aux_gids.clone();
-                // SAFETY: ptr is valid. gids slice is valid for len elements.
-                unsafe {
-                    nfs_set_auxiliary_gids(ptr, gids.len() as u32, gids.as_mut_ptr());
-                }
-            }
-
-            let c_host = CString::new(host)
-                .map_err(|_| NfsError::ExportFatal("invalid host string".into()))?;
-            let c_export = CString::new(export)
-                .map_err(|_| NfsError::ExportFatal("invalid export string".into()))?;
-
-            // SAFETY: ptr is valid. c_host and c_export are valid NUL-terminated C strings.
-            let ret = unsafe { nfs_mount(ptr, c_host.as_ptr(), c_export.as_ptr()) };
-            if ret != 0 {
-                let err_msg = get_libnfs_error(ptr);
-                return Err(Box::new(map_libnfs_error(ret, &err_msg))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-
-            // Root file handle is "/" (root of the mounted export)
-            let root_fh = path_to_nfsfh("/");
-
-            Ok(Box::new(Nfs4Ops::new(ctx, root_fh, max_dir_entries)) as Box<dyn NfsOps>)
-        })
-        .await
-        .map_err(|e| {
-            Box::new(NfsError::Transient(format!("connect task failed: {e}")))
-                as Box<dyn std::error::Error + Send + Sync>
-        })?
-    }
-
-    async fn detect_version(&self, host: &str) -> connector::Result<NfsVersion> {
-        let host = host.to_string();
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            tokio::task::spawn_blocking(move || {
-                let mut ctx = LibnfsContext::new()?;
-                let ptr = ctx.as_ptr();
-
-                // SAFETY: ptr is valid. Force NFSv4.
-                unsafe {
-                    nfs_set_version(ptr, 4);
-                }
-
-                let c_host = CString::new(host)
-                    .map_err(|_| NfsError::ExportFatal("invalid host string".into()))?;
-                let c_root = CString::new("/").unwrap();
-
-                // Try mounting pseudo-root — if it works, server supports NFSv4
-                // SAFETY: ptr is valid. c_host and c_root are valid NUL-terminated C strings.
-                let ret = unsafe { nfs_mount(ptr, c_host.as_ptr(), c_root.as_ptr()) };
-                if ret != 0 {
-                    let err_msg = get_libnfs_error(ptr);
-                    return Err(Box::new(map_libnfs_error(ret, &err_msg))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-
-                // Drop cleans up the context (unmount + destroy)
-                drop(ctx);
-                Ok(NfsVersion::V4)
-            }),
+    ) -> NfsResult<Box<dyn NfsOps>> {
+        let host: Host = host.parse()?;
+        let path = unescape(export)
+            .map_err(|e| NfsError::invalid_argument(format!("export {export:?}: {e}")))?;
+        let export = session::c_path(&path)?;
+        let opts = self.net.options();
+        let invalid = |what| NfsError::invalid_argument(format!("{what} contains NUL"));
+        let client_id = CString::new(format!("{}-{:016x}", opts.client_name, fastrand::u64(..)))
+            .map_err(|_| invalid("client name"))?;
+        let machine =
+            CString::new(opts.client_name.as_str()).map_err(|_| invalid("client name"))?;
+        let slot = GLOBAL_SLOTS.reserve(&self.live)?;
+        let (peers, peers_rx) = mpsc::unbounded_channel();
+        let (done, done_rx) = oneshot::channel();
+        let relay = relay::start(
+            Arc::clone(&self.net),
+            host.clone(),
+            NFS_PORT,
+            peers_rx,
+            done_rx,
         )
-        .await;
-
-        match result {
-            Ok(Ok(inner)) => inner,
-            Ok(Err(join_err)) => Err(Box::new(NfsError::Transient(format!(
-                "detect_version task failed: {join_err}"
-            )))),
-            Err(_) => Err(Box::new(NfsError::Transient(
-                "NFSv4 version detection timed out".into(),
-            ))),
-        }
+        .await?;
+        let ctl = relay.ctl.clone();
+        let params = Params {
+            relay: Relayed {
+                port: relay.port,
+                ctl: relay.ctl.clone(),
+                peers,
+                done,
+            },
+            addr: host.to_string(),
+            export,
+            first_minor: self.minors.get(&host).map_or(0, |m| *m),
+            rpc_timeout: opts.rpc_timeout,
+            connect_timeout: opts.connect_timeout,
+            client_id,
+            verifier: fastrand::u64(..).to_ne_bytes(),
+            machine,
+            creds: creds.clone(),
+            max_reply: opts.max_reply_bytes,
+            listing_budget: listing_budget(opts.max_dir_entries),
+        };
+        let budget = opts.connect_timeout + c_budget(CONNECT_RPCS, opts.rpc_timeout);
+        let kill: Kill = Box::new(move || ctl.kill());
+        let (worker, info) = Worker::spawn(
+            slot,
+            sys::now_ms,
+            opts.rpc_timeout,
+            budget,
+            kill,
+            move |dl| session::connect(params, dl),
+        )
+        .await?;
+        self.minors.insert(host.clone(), info.minor);
+        tracing::debug!(host = %host, minor = info.minor, read = info.read_max, "NFSv4 session up");
+        Ok(Box::new(Nfs4Ops::new(
+            worker,
+            &info,
+            opts.dir_limits(),
+            host,
+            Arc::clone(&self.permits),
+            relay.ctl,
+            relay.closed,
+        )))
     }
 }
 
@@ -160,43 +169,22 @@ impl NfsConnector for Nfs4Connector {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    #[ignore = "requires NFSv4 server — set NFS_TEST_HOST and NFS_TEST_EXPORT"]
-    async fn nfs4_connector_connects_and_mounts() {
-        let host = std::env::var("NFS_TEST_HOST").expect("NFS_TEST_HOST not set");
-        let export = std::env::var("NFS_TEST_EXPORT").expect("NFS_TEST_EXPORT not set");
-        let connector = Nfs4Connector::new();
-        let ops = connector
-            .connect(&host, &export, &AuthCreds::root())
-            .await
-            .expect("connect failed");
-        assert!(!ops.root_handle().as_bytes().is_empty());
-    }
-
-    #[tokio::test]
-    #[ignore = "requires NFSv4 server — set NFS_TEST_HOST"]
-    async fn nfs4_detect_version() {
-        let host = std::env::var("NFS_TEST_HOST").expect("NFS_TEST_HOST not set");
-        let connector = Nfs4Connector::new();
-        let version = connector
-            .detect_version(&host)
-            .await
-            .expect("detect_version failed");
-        assert_eq!(version, NfsVersion::V4);
-    }
-
-    #[tokio::test]
-    #[ignore = "network-dependent: verifies detect_version times out on unreachable host"]
-    async fn nfs4_detect_version_times_out_on_unreachable() {
-        let connector = Nfs4Connector::new();
-        let start = std::time::Instant::now();
-        // RFC 5737 TEST-NET-1: should be unreachable/black-holed
-        let result = connector.detect_version("192.0.2.1").await;
-        assert!(result.is_err(), "should fail on unreachable host");
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(35),
-            "detect_version took too long ({:?}), likely missing timeout",
-            start.elapsed()
-        );
+    #[tokio::test(start_paused = true)]
+    async fn listings_are_limited_per_host_and_overall() {
+        let permits = ListingPermits::new();
+        let host = |i: usize| Host::Ip([192, 0, 2, i as u8].into());
+        let wait = Duration::from_secs(5);
+        let mut held = Vec::new();
+        for i in 0..GLOBAL_LISTINGS {
+            let permit = permits.acquire(&host(i / HOST_LISTINGS), wait).await;
+            held.push(permit.unwrap());
+            if held.len() == HOST_LISTINGS {
+                let full = NfsError::LocalResource("listing permits exhausted".into());
+                assert_eq!(permits.acquire(&host(0), wait).await.err(), Some(full));
+            }
+        }
+        assert!(permits.acquire(&host(99), wait).await.is_err());
+        held.pop();
+        assert!(permits.acquire(&host(99), wait).await.is_ok());
     }
 }

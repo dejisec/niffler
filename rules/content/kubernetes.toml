@@ -1,0 +1,28 @@
+[[rules]]
+name = "KubeconfigCredentials"
+scope = "ContentsEnumeration"
+match_location = "FileContentAsString"
+match_type = "Regex"
+patterns = ['(?m)^[ \t]*(?:client-key-data|token|password|id-token|refresh-token|client-secret)[ \t]*:[ \t]*["\x27]?(?P<secret>[^\s"\x27]{20,})']
+action = "Snaffle"
+triage = "Black"
+relay_only = true
+exclude_values = ['^\$|^\{\{', '(?i)example|placeholder|redacted']
+context_bytes = 200
+description = "Kubeconfig user credentials -- client key, bearer token, password or OIDC tokens"
+
+[[rules]]
+name = "KubernetesSecretManifests"
+scope = "ContentsEnumeration"
+match_location = "FileContentAsString"
+match_type = "Regex"
+patterns = [
+    # YAML, also as a List item or with a quoted or commented value
+    '(?m)^[ \t]*(?:-[ \t]+)?kind:[ \t]*(?:Secret|"Secret"|\x27Secret\x27)[ \t]*(?:#[^\r\n]*)?$',
+    # JSON (`kubectl get secret -o json`)
+    '"kind"[ \t]*:[ \t]*"Secret"',
+]
+action = "Snaffle"
+triage = "Yellow"
+context_bytes = 200
+description = "Kubernetes Secret manifest -- data values are base64, not encrypted"

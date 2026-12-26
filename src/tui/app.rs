@@ -1,287 +1,464 @@
-//! Live dashboard state and its reducer. Pure and terminal-free so it can be
-//! unit-tested and rendered against a `TestBackend`.
+//! Pure and terminal-free, so it can be unit-tested and rendered against a `TestBackend`.
 
 use std::collections::VecDeque;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
-use crate::classifier::Triage;
-use crate::config::OperatingMode;
-use crate::tui::{FindingEvent, LogEvent, Tally};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-/// Max findings retained in the scrollable feed. Older rows drop; SQLite keeps all.
-pub const FEED_CAP: usize = 10_000;
-/// Max log lines retained for the log pane.
-pub const LOG_CAP: usize = 500;
+use crate::core::Triage;
+use crate::tui::reporter::Item;
+use crate::tui::session::DoneBanner;
+use crate::tui::summary::SummaryOutcomeKind;
+use crate::tui::view::FindingView;
 
-/// Which severities the feed currently shows. `f` cycles through these.
+/// Older rows drop; SQLite keeps all.
+pub(crate) const FEED_CAP: usize = 10_000;
+/// A lingering Done dashboard closes after this long without a key.
+pub(crate) const LINGER_IDLE: Duration = Duration::from_secs(600);
+const QUIT_CONFIRM: Duration = Duration::from_secs(3);
+/// Items taken from the feed channel per loop turn, so keys stay responsive in a flood.
+const FEED_BURST: usize = 2048;
+/// Page size until the first layout reports the real one.
+const DEFAULT_PAGE: usize = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FeedFilter {
+pub(crate) enum FeedFilter {
     All,
-    Yellow,
-    Red,
+    AtLeastYellow,
+    AtLeastRed,
     Black,
 }
 
 impl FeedFilter {
-    #[must_use]
-    pub fn next(self) -> Self {
+    const fn next(self) -> Self {
         match self {
-            Self::All => Self::Yellow,
-            Self::Yellow => Self::Red,
-            Self::Red => Self::Black,
+            Self::All => Self::AtLeastYellow,
+            Self::AtLeastYellow => Self::AtLeastRed,
+            Self::AtLeastRed => Self::Black,
             Self::Black => Self::All,
         }
     }
 
-    #[must_use]
-    pub fn min_triage(self) -> Option<Triage> {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::All => None,
-            Self::Yellow => Some(Triage::Yellow),
-            Self::Red => Some(Triage::Red),
-            Self::Black => Some(Triage::Black),
+            Self::All => "all",
+            Self::AtLeastYellow => "\u{2265}yellow",
+            Self::AtLeastRed => "\u{2265}red",
+            Self::Black => "black",
+        }
+    }
+
+    fn passes(self, v: &FindingView) -> bool {
+        match self {
+            Self::All => true,
+            Self::AtLeastYellow => v.triage >= Triage::Yellow,
+            Self::AtLeastRed => v.triage >= Triage::Red,
+            Self::Black => v.triage == Triage::Black,
         }
     }
 }
 
-/// All live dashboard state. Mutated only by the reducer methods below.
-pub struct App {
-    pub mode: OperatingMode,
-    pub feed: VecDeque<FindingEvent>,
-    pub logs: VecDeque<LogEvent>,
-    pub tally: Tally,
-    pub filter: FeedFilter,
-    pub autoscroll: bool,
-    /// Rows scrolled back from the newest. 0 = pinned to the latest.
-    pub scroll_offset: usize,
-    pub should_quit: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Feed,
+    Log,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunPhase {
+    Running,
+    Stopping,
+    /// The scan is over and the dashboard lingers until a close key, a signal or `LINGER_IDLE`.
+    Done {
+        kind: SummaryOutcomeKind,
+        abandoned_hosts: u64,
+        since: Instant,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    None,
+    Redraw,
+    /// A stop request on the shared `Shutdown`; a second one forces the exit (main's job).
+    RequestStop,
+    /// Raw mode and the screen again, then a full redraw (Ctrl-L).
+    Repaint,
+    /// Hand the terminal back and stop the job (Ctrl+Z).
+    Suspend,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PhaseStep {
+    Unchanged,
+    Changed,
+    Close,
+}
+
+/// The rows to draw, oldest first. `selected` is set only when the view is anchored.
+pub(crate) struct FeedWindow<'a> {
+    pub rows: Vec<&'a FindingView>,
+    pub selected: Option<u64>,
+}
+
+/// Feed seqs are contiguous: `feed[i].seq == front_seq + i`.
+pub(crate) struct App {
+    feed: VecDeque<FindingView>,
+    cap: usize,
+    next_seq: u64,
+    pub(crate) filter: FeedFilter,
+    /// `None` follows the newest row; `Some(seq)` holds the view on that row.
+    anchor: Option<u64>,
+    page: usize,
+    pub(crate) focus: Focus,
+    /// Log lines scrolled back from the newest.
+    log_back: usize,
+    log_max_back: usize,
+    log_page: usize,
+    pub(crate) phase: RunPhase,
+    quit_armed: Option<Instant>,
+    last_key: Instant,
 }
 
 impl App {
-    #[must_use]
-    pub fn new(mode: OperatingMode) -> Self {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self::with_cap(FEED_CAP, now)
+    }
+
+    pub(crate) fn with_cap(cap: usize, now: Instant) -> Self {
         Self {
-            mode,
-            feed: VecDeque::with_capacity(1024),
-            logs: VecDeque::with_capacity(LOG_CAP),
-            tally: Tally::default(),
+            feed: VecDeque::with_capacity(cap.min(1024)),
+            cap: cap.max(1),
+            next_seq: 1,
             filter: FeedFilter::All,
-            autoscroll: true,
-            scroll_offset: 0,
-            should_quit: false,
+            anchor: None,
+            page: DEFAULT_PAGE,
+            focus: Focus::Feed,
+            log_back: 0,
+            log_max_back: 0,
+            log_page: DEFAULT_PAGE,
+            phase: RunPhase::Running,
+            quit_armed: None,
+            last_key: now,
         }
     }
 
-    pub fn push_finding(&mut self, ev: FindingEvent) {
-        self.tally.record(&ev.host, ev.triage);
-        self.feed.push_back(ev);
-        // The viewport is positioned by `scroll_offset` rows back from the
-        // newest finding. While paused or scrolled (autoscroll off), a freshly
-        // appended finding shifts "newest", so advance the offset in lockstep
-        // to keep the same rows on screen — otherwise the view drifts forward
-        // and pause/scroll appear to do nothing during a live scan.
-        if !self.autoscroll {
-            self.scroll_offset = (self.scroll_offset + 1).min(self.feed.len());
+    pub(crate) fn ingest(&mut self, rx: &Receiver<Item>) -> bool {
+        let mut any = false;
+        for item in rx.try_iter().take(FEED_BURST) {
+            self.push(item.view(0));
+            any = true;
         }
-        while self.feed.len() > FEED_CAP {
+        any
+    }
+
+    /// Counts live in `DisplayCounters`.
+    pub(crate) fn push(&mut self, mut v: FindingView) {
+        v.seq = self.next_seq;
+        self.next_seq += 1;
+        self.feed.push_back(v);
+        while self.feed.len() > self.cap {
             self.feed.pop_front();
-            if !self.autoscroll && self.scroll_offset > 0 {
-                self.scroll_offset = self.scroll_offset.saturating_sub(1);
+        }
+        // Eviction only clamps the anchor; arrivals never move it.
+        if let Some(a) = self.anchor {
+            self.anchor = Some(a.max(self.front_seq()));
+        }
+    }
+
+    fn front_seq(&self) -> u64 {
+        self.feed.front().map_or(self.next_seq, |v| v.seq)
+    }
+
+    fn index_of(&self, seq: u64) -> Option<usize> {
+        let i = usize::try_from(seq.checked_sub(self.front_seq())?).ok()?;
+        (i < self.feed.len()).then_some(i)
+    }
+
+    pub(crate) const fn is_live(&self) -> bool {
+        self.anchor.is_none()
+    }
+
+    pub(crate) fn set_page(&mut self, rows: usize) {
+        self.page = rows.max(1);
+    }
+
+    /// The pane holds `lines`, `rows` of them visible.
+    pub(crate) fn set_log_bounds(&mut self, lines: usize, rows: usize) {
+        self.log_max_back = lines.saturating_sub(rows);
+        self.log_page = rows.max(1);
+        self.log_back = self.log_back.min(self.log_max_back);
+    }
+
+    pub(crate) const fn log_back(&self) -> usize {
+        self.log_back
+    }
+
+    pub(crate) const fn quit_armed(&self) -> bool {
+        self.quit_armed.is_some()
+    }
+
+    pub(crate) const fn done_since(&self) -> Option<Instant> {
+        match self.phase {
+            RunPhase::Done { since, .. } => Some(since),
+            _ => None,
+        }
+    }
+
+    /// The passing row the view is on: the newest when live; otherwise the nearest at or before
+    /// the anchor, else the first after it.
+    fn selected_index(&self) -> Option<usize> {
+        let f = self.filter;
+        match self.anchor {
+            None => self.feed.iter().rposition(|v| f.passes(v)),
+            Some(a) => {
+                let idx = self.index_of(a)?;
+                self.feed
+                    .range(..=idx)
+                    .rposition(|v| f.passes(v))
+                    .or_else(|| {
+                        self.feed
+                            .range(idx + 1..)
+                            .position(|v| f.passes(v))
+                            .map(|i| idx + 1 + i)
+                    })
             }
         }
     }
 
-    pub fn push_log(&mut self, ev: LogEvent) {
-        self.logs.push_back(ev);
-        while self.logs.len() > LOG_CAP {
-            self.logs.pop_front();
+    pub(crate) fn selected(&self) -> Option<&FindingView> {
+        self.selected_index().map(|i| &self.feed[i])
+    }
+
+    /// O(page) plus the rows the filter skips. A full page shows whenever that many rows pass.
+    pub(crate) fn window(&self) -> FeedWindow<'_> {
+        let f = self.filter;
+        let Some(sel) = self.selected_index() else {
+            return FeedWindow {
+                rows: Vec::new(),
+                selected: None,
+            };
+        };
+        let mut rows: Vec<&FindingView> = self
+            .feed
+            .range(..=sel)
+            .rev()
+            .filter(|v| f.passes(v))
+            .take(self.page)
+            .collect();
+        rows.reverse();
+        if self.anchor.is_some() && rows.len() < self.page {
+            let more = self.page - rows.len();
+            rows.extend(
+                self.feed
+                    .range(sel + 1..)
+                    .filter(|v| f.passes(v))
+                    .take(more),
+            );
+        }
+        FeedWindow {
+            rows,
+            selected: self.anchor.map(|_| self.feed[sel].seq),
         }
     }
 
-    #[must_use]
-    pub fn feed_len(&self) -> usize {
-        self.feed.len()
+    fn scroll_up(&mut self, n: usize) {
+        let Some(sel) = self.selected_index() else {
+            return;
+        };
+        let f = self.filter;
+        let mut target = sel;
+        let mut left = n;
+        for i in (0..sel).rev() {
+            if left == 0 {
+                break;
+            }
+            if f.passes(&self.feed[i]) {
+                target = i;
+                left -= 1;
+            }
+        }
+        self.anchor = Some(self.feed[target].seq);
     }
 
-    /// Findings currently passing the feed filter, oldest->newest.
-    pub fn visible_findings(&self) -> impl Iterator<Item = &FindingEvent> {
-        let min = self.filter.min_triage();
-        self.feed
-            .iter()
-            .filter(move |f| min.is_none_or(|m| f.triage >= m))
+    /// Reaching the newest passing row returns to live.
+    fn scroll_down(&mut self, n: usize) {
+        if self.anchor.is_none() {
+            return;
+        }
+        let Some(sel) = self.selected_index() else {
+            self.anchor = None;
+            return;
+        };
+        let f = self.filter;
+        let feed = &self.feed;
+        let mut after = (sel + 1..feed.len()).filter(|&i| f.passes(&feed[i]));
+        let target = after.by_ref().take(n).last().unwrap_or(sel);
+        let more = after.next().is_some();
+        self.anchor = more.then(|| feed[target].seq);
     }
 
-    pub fn cycle_filter(&mut self) {
-        self.filter = self.filter.next();
-    }
-
-    pub fn toggle_pause(&mut self) {
-        self.autoscroll = !self.autoscroll;
-        if self.autoscroll {
-            self.scroll_offset = 0;
+    fn scroll_to_oldest(&mut self) {
+        let f = self.filter;
+        if let Some(v) = self.feed.iter().find(|v| f.passes(v)) {
+            self.anchor = Some(v.seq);
         }
     }
 
-    pub fn scroll_up(&mut self, n: usize) {
-        self.autoscroll = false;
-        self.scroll_offset = (self.scroll_offset + n).min(self.feed.len());
+    fn toggle_pause(&mut self) {
+        self.anchor = match self.anchor {
+            Some(_) => None,
+            None => self.selected().map(|v| v.seq),
+        };
     }
 
-    pub fn scroll_down(&mut self, n: usize) {
-        self.scroll_offset = self.scroll_offset.saturating_sub(n);
-        if self.scroll_offset == 0 {
-            self.autoscroll = true;
+    fn scroll(&mut self, up: bool, n: usize) {
+        match (self.focus, up) {
+            (Focus::Feed, true) => self.scroll_up(n),
+            (Focus::Feed, false) => self.scroll_down(n),
+            (Focus::Log, true) => {
+                self.log_back = self.log_back.saturating_add(n).min(self.log_max_back);
+            }
+            (Focus::Log, false) => self.log_back = self.log_back.saturating_sub(n),
         }
     }
 
-    pub fn quit(&mut self) {
-        self.should_quit = true;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::Utc;
-
-    fn finding(host: &str, triage: Triage) -> FindingEvent {
-        FindingEvent {
-            timestamp: Utc::now(),
-            host: host.into(),
-            export_path: "/e".into(),
-            file_path: "p".into(),
-            triage,
-            rule_name: "R".into(),
-            context: None,
-            file_size: 1,
-            file_mode: 0o600,
-            file_uid: 0,
-            last_modified: Utc::now(),
+    fn jump(&mut self, oldest: bool) {
+        match (self.focus, oldest) {
+            (Focus::Feed, true) => self.scroll_to_oldest(),
+            (Focus::Feed, false) => self.anchor = None,
+            (Focus::Log, true) => self.log_back = self.log_max_back,
+            (Focus::Log, false) => self.log_back = 0,
         }
     }
 
-    #[test]
-    fn push_finding_updates_feed_and_tally() {
-        let mut app = App::new(OperatingMode::Scan);
-        app.push_finding(finding("h1", Triage::Black));
-        app.push_finding(finding("h1", Triage::Red));
-        assert_eq!(app.tally.total(), 2);
-        assert_eq!(app.feed_len(), 2);
+    const fn page_size(&self) -> usize {
+        match self.focus {
+            Focus::Feed => self.page,
+            Focus::Log => self.log_page,
+        }
     }
 
-    #[test]
-    fn autoscroll_stays_pinned_to_newest() {
-        let mut app = App::new(OperatingMode::Scan);
-        for _ in 0..10 {
-            app.push_finding(finding("h", Triage::Green));
+    /// Running + requested -> Stopping. `done` -> Done, or Close at once without a linger.
+    /// Done + requested -> Close (a linger only starts for a completed run, so any request
+    /// seen then was sent to close the dashboard). Done + `LINGER_IDLE` without a key -> Close.
+    pub(crate) fn set_phase(
+        &mut self,
+        done: Option<&DoneBanner>,
+        shutdown_requested: bool,
+        now: Instant,
+    ) -> PhaseStep {
+        let mut step = PhaseStep::Unchanged;
+        if self
+            .quit_armed
+            .is_some_and(|t| now.saturating_duration_since(t) >= QUIT_CONFIRM)
+        {
+            self.quit_armed = None;
+            step = PhaseStep::Changed;
         }
-        assert!(app.autoscroll);
-        for _ in 0..5 {
-            app.push_finding(finding("h", Triage::Green));
+        if let RunPhase::Done { since, .. } = self.phase {
+            let idle = now.saturating_duration_since(since.max(self.last_key));
+            return if shutdown_requested || idle >= LINGER_IDLE {
+                PhaseStep::Close
+            } else {
+                step
+            };
         }
-        assert_eq!(
-            app.scroll_offset, 0,
-            "autoscroll must stay pinned to the newest finding"
-        );
+        if let Some(b) = done {
+            if !b.linger {
+                return PhaseStep::Close;
+            }
+            self.phase = RunPhase::Done {
+                kind: b.kind,
+                abandoned_hosts: b.abandoned_hosts,
+                since: now,
+            };
+            self.quit_armed = None;
+            return PhaseStep::Changed;
+        }
+        if shutdown_requested && self.phase == RunPhase::Running {
+            self.phase = RunPhase::Stopping;
+            return PhaseStep::Changed;
+        }
+        step
     }
 
-    #[test]
-    fn paused_viewport_does_not_drift_as_findings_stream() {
-        let mut app = App::new(OperatingMode::Scan);
-        for _ in 0..10 {
-            app.push_finding(finding("h", Triage::Green));
+    /// Raw mode turns off ISIG, so Ctrl-C, Ctrl-\ and Ctrl+Z arrive here as keys.
+    pub(crate) fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        if key.kind != KeyEventKind::Press {
+            return Action::None;
         }
-        app.toggle_pause(); // autoscroll off; viewport end = feed_len - offset = 10
-        let anchor = app.feed_len() - app.scroll_offset;
-        for _ in 0..5 {
-            app.push_finding(finding("h", Triage::Green));
+        self.last_key = now;
+        let done = matches!(self.phase, RunPhase::Done { .. });
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return match key.code {
+                KeyCode::Char('c' | '\\') if done => Action::Close,
+                KeyCode::Char('c' | '\\') => Action::RequestStop,
+                KeyCode::Char('z') => Action::Suspend,
+                KeyCode::Char('l') => Action::Repaint,
+                _ => Action::None,
+            };
         }
-        assert!(!app.autoscroll);
-        assert_eq!(
-            app.feed_len() - app.scroll_offset,
-            anchor,
-            "a paused feed must not drift toward the newest finding"
-        );
+        match key.code {
+            KeyCode::Char('q') => return self.quit(now),
+            KeyCode::Enter | KeyCode::Esc if done => return Action::Close,
+            KeyCode::Esc => return self.escape(),
+            KeyCode::Char('f') => self.filter = self.filter.next(),
+            KeyCode::Char('p' | ' ') => self.toggle_pause(),
+            KeyCode::Char('l') => {
+                self.focus = match self.focus {
+                    Focus::Feed => Focus::Log,
+                    Focus::Log => Focus::Feed,
+                };
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.scroll(true, 1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll(false, 1),
+            KeyCode::PageUp => self.scroll(true, self.page_size()),
+            KeyCode::PageDown => self.scroll(false, self.page_size()),
+            KeyCode::Home | KeyCode::Char('g') => self.jump(true),
+            KeyCode::End | KeyCode::Char('G') => self.jump(false),
+            _ => return Action::None,
+        }
+        Action::Redraw
     }
 
-    #[test]
-    fn scrolled_viewport_anchors_while_findings_stream() {
-        let mut app = App::new(OperatingMode::Scan);
-        for _ in 0..10 {
-            app.push_finding(finding("h", Triage::Green));
+    /// One stray `q` never stops a scan: the first arms a confirmation.
+    fn quit(&mut self, now: Instant) -> Action {
+        match self.phase {
+            RunPhase::Done { .. } => Action::Close,
+            RunPhase::Stopping => Action::None,
+            RunPhase::Running => {
+                if self
+                    .quit_armed
+                    .take()
+                    .is_some_and(|t| now.saturating_duration_since(t) < QUIT_CONFIRM)
+                {
+                    Action::RequestStop
+                } else {
+                    self.quit_armed = Some(now);
+                    Action::Redraw
+                }
+            }
         }
-        app.scroll_up(3); // autoscroll off; viewport end = 7
-        let anchor = app.feed_len() - app.scroll_offset;
-        for _ in 0..4 {
-            app.push_finding(finding("h", Triage::Green));
-        }
-        assert_eq!(
-            app.feed_len() - app.scroll_offset,
-            anchor,
-            "scrolled-back feed must stay anchored as new findings arrive"
-        );
     }
 
-    #[test]
-    fn feed_respects_cap() {
-        let mut app = App::new(OperatingMode::Scan);
-        for _ in 0..(FEED_CAP + 50) {
-            app.push_finding(finding("h", Triage::Green));
+    fn escape(&mut self) -> Action {
+        let disarmed = self.quit_armed.take().is_some();
+        let left_log = self.focus == Focus::Log;
+        self.focus = Focus::Feed;
+        if disarmed || left_log {
+            Action::Redraw
+        } else {
+            Action::None
         }
-        assert_eq!(app.feed_len(), FEED_CAP);
-        assert_eq!(app.tally.total() as usize, FEED_CAP + 50);
     }
 
-    #[test]
-    fn filter_cycles_and_filters_visible() {
-        let mut app = App::new(OperatingMode::Scan);
-        app.push_finding(finding("h", Triage::Green));
-        app.push_finding(finding("h", Triage::Red));
-        assert_eq!(app.filter, FeedFilter::All);
-        assert_eq!(app.visible_findings().count(), 2);
-        app.cycle_filter(); // Yellow
-        app.cycle_filter(); // Red
-        assert_eq!(app.filter, FeedFilter::Red);
-        assert_eq!(app.visible_findings().count(), 1);
-    }
-
-    #[test]
-    fn pause_toggles_autoscroll() {
-        let mut app = App::new(OperatingMode::Scan);
-        assert!(app.autoscroll);
-        app.toggle_pause();
-        assert!(!app.autoscroll);
-        app.toggle_pause();
-        assert!(app.autoscroll);
-    }
-
-    #[test]
-    fn scroll_clamps_to_bounds() {
-        let mut app = App::new(OperatingMode::Scan);
-        for _ in 0..5 {
-            app.push_finding(finding("h", Triage::Green));
-        }
-        app.scroll_up(3);
-        assert!(!app.autoscroll);
-        assert_eq!(app.scroll_offset, 3);
-        app.scroll_up(100);
-        assert_eq!(app.scroll_offset, 5, "cannot scroll past the buffer length");
-        app.scroll_down(2);
-        assert_eq!(app.scroll_offset, 3);
-    }
-
-    #[test]
-    fn push_log_respects_cap() {
-        let mut app = App::new(OperatingMode::Scan);
-        for i in 0..(LOG_CAP + 10) {
-            app.push_log(LogEvent {
-                level: crate::tui::LogLevel::Warn,
-                message: format!("m{i}"),
-            });
-        }
-        assert_eq!(app.logs.len(), LOG_CAP);
-        assert_eq!(
-            app.logs.back().unwrap().message,
-            format!("m{}", LOG_CAP + 9)
-        );
+    /// Findings only, by severity, newest first.
+    pub(crate) fn digest(&self, n: usize) -> Vec<FindingView> {
+        let mut rows: Vec<&FindingView> = self.feed.iter().filter(|v| !v.misconfig).collect();
+        rows.sort_unstable_by(|a, b| b.triage.cmp(&a.triage).then(b.seq.cmp(&a.seq)));
+        rows.into_iter().take(n).cloned().collect()
     }
 }

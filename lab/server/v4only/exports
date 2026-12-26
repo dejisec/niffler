@@ -1,0 +1,2 @@
+/srv/v4        *(ro,insecure,no_root_squash,no_subtree_check,crossmnt,fsid=0,sync)
+/srv/v4/child  *(ro,insecure,no_root_squash,no_subtree_check,fsid=7101,sync)

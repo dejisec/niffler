@@ -1,2 +1,1 @@
-<button class="review-btn{% if reviewed %} reviewed{% endif %}"
-    hx-post="/api/findings/{{ id }}/review" hx-swap="outerHTML">{% if reviewed %}&#9745;{% else %}&#9744;{% endif %}</button>
+{% import "partials/_macros.html" as m %}{% call m::review_button(id, review) %}{% endcall %}

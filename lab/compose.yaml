@@ -1,0 +1,98 @@
+name: niffler-lab
+
+x-lab-env: &lab-env
+  NFS_LAB_SERVER: ${LAB_SERVER_KIND:-unset}
+  NFS_TEST_HOST: ${LAB_NET:-172.29.53}.10
+  NFS_TEST_HOSTNAME: nfs-server
+  NFS_TEST_UNREACHABLE: ${LAB_NET:-172.29.53}.250
+  NFS_TEST_BLACKHOLE: ${LAB_NET:-172.29.53}.251
+  NFS_TEST_TARPIT: ${LAB_NET:-172.29.53}.252
+  NFS_TEST_EXPORT: /srv/nfs/fixtures
+  LAB_VALGRIND: ${LAB_VALGRIND:-0}
+  CARGO_TARGET_DIR: /target
+  CARGO_BUILD_JOBS: ${LAB_JOBS:?run lab/run.sh}
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+x-nfs-server: &nfs-server
+  privileged: true
+  volumes: ["srv:/srv"]
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/lab-ready"]
+    interval: 2s
+    timeout: 5s
+    retries: 90
+  networks:
+    lab:
+      ipv4_address: ${LAB_NET:-172.29.53}.10
+      aliases: [nfs-server]
+
+x-net: &net
+  profiles: [peers]
+  build: { context: server, dockerfile: net.Dockerfile }
+  image: niffler-lab/net:dev
+
+services:
+  nfs-kernel:
+    <<: *nfs-server
+    profiles: [kernel]
+    build: { context: server, dockerfile: kernel.Dockerfile }
+    image: niffler-lab/nfs-kernel:dev
+  nfs-ganesha:
+    <<: *nfs-server
+    profiles: [ganesha]
+    build: { context: server, dockerfile: ganesha.Dockerfile }
+    image: niffler-lab/nfs-ganesha:dev
+  blackhole:
+    <<: *net
+    cap_add: [NET_ADMIN]
+    command: ["sh", "-c", "iptables -A INPUT -p tcp -j DROP && exec sleep infinity"]
+    healthcheck:
+      test: ["CMD", "iptables", "-C", "INPUT", "-p", "tcp", "-j", "DROP"]
+      interval: 1s
+      retries: 20
+    networks:
+      lab:
+        ipv4_address: ${LAB_NET:-172.29.53}.251
+  tarpit:
+    <<: *net
+    command: ["sh", "-c", "for p in 111 2049 20048; do socat TCP-LISTEN:$$p,fork,reuseaddr SYSTEM:'sleep 3600' & done; wait"]
+    healthcheck:
+      test: ["CMD-SHELL", "ss -Hltn | grep -q ':2049 '"]
+      interval: 1s
+      retries: 20
+    networks:
+      lab:
+        ipv4_address: ${LAB_NET:-172.29.53}.252
+  runner:
+    profiles: [runner]
+    working_dir: /src
+    environment: *lab-env
+    entrypoint: ["bash", "/src/lab/runner/test.sh"]
+    cap_add: [NET_ADMIN]
+    # Docker lowers this to 0 in every container, which would let non-root tests bind reserved ports.
+    sysctls: { net.ipv4.ip_unprivileged_port_start: 1024 }
+    networks: [lab]
+    build:
+      context: runner
+      args: { RUST_TOOLCHAIN: "${RUST_TOOLCHAIN:?run lab/run.sh}" }
+    image: niffler-lab/runner:dev
+    volumes: ["..:/src:ro", "srv:/srv", "cargo-registry:/usr/local/cargo/registry", "target:/target"]
+
+networks:
+  lab:
+    ipam:
+      config:
+        - subnet: ${LAB_NET:-172.29.53}.0/24
+          ip_range: ${LAB_NET:-172.29.53}.128/26
+  isolated:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${LAB_ISOLATED_NET:-172.29.54}.0/24
+          ip_range: ${LAB_ISOLATED_NET:-172.29.54}.128/26
+
+volumes:
+  srv:
+  cargo-registry:
+  target:

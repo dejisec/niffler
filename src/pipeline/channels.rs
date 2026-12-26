@@ -1,176 +1,223 @@
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
-use chrono::{DateTime, Utc};
-use serde::Serialize;
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::classifier::Triage;
-use crate::nfs::{AuthCreds, ExportAccessOptions, Misconfiguration, NfsAttrs, NfsFh, NfsVersion};
+use crate::core::{FileRef, ServerPath};
+use crate::nfs::{AuthCreds, NfsAttrs, NfsError, NfsFh, NfsVersion};
+use crate::output::sink::{self, SINK_CHANNEL_BOUND, SinkCounters, SinkRx, SinkTx};
+use crate::walker::LocalRoot;
 
-/// Discovery → Walker: one discovered NFS export to walk.
+use super::conn::HostRef;
+use super::creds::{CredConfig, CredentialSet};
+use super::queues::FileCredit;
+
+/// Discovery → Walker. An export nested in another queued export of its host is sent after that
+/// one, which walks the nested tree and lists it in `nested`.
 #[derive(Debug, Clone)]
 pub struct ExportMsg {
-    pub host: String,
-    pub export_path: String,
-    pub nfs_version: NfsVersion,
-    pub access_options: ExportAccessOptions,
-    pub harvested_uids: Vec<AuthCreds>,
-    pub misconfigs: Vec<Misconfiguration>,
+    /// Names the host in findings and store rows.
+    pub host: Arc<str>,
+    /// What the walker connects to: an IP literal, or the name under a proxy.
+    pub addr: Arc<str>,
+    pub export: ServerPath,
+    pub version: NfsVersion,
+    pub namespace: ExportNamespace,
+    /// Owners to try after the primary identity, in rank order.
+    pub harvested: Vec<AuthCreds>,
+    pub nested: Vec<ServerPath>,
 }
 
-/// How to read file content — NFS remote or local filesystem.
-#[derive(Debug, Clone)]
-pub enum FileReader {
-    Nfs { host: String, export: String },
-    Local { path: PathBuf },
-}
-
-/// Walker → Scanner: one file to scan.
-#[derive(Debug)]
-pub struct FileMsg {
-    pub host: String,
-    pub export_path: String,
-    pub file_path: String,
-    pub file_handle: NfsFh,
-    pub attrs: NfsAttrs,
-    pub reader: FileReader,
-    /// NFS protocol version of the export this file belongs to, so the scanner
-    /// reads content with a matching connector. Ignored for local-path reads.
-    pub nfs_version: NfsVersion,
-    /// UID/GID pairs harvested during discovery for this export.
-    pub harvested_uids: Vec<AuthCreds>,
-}
-
-/// Scanner → Output: one finding to report.
-#[derive(Debug, Serialize)]
-pub struct ResultMsg {
-    pub timestamp: DateTime<Utc>,
-    pub host: String,
-    pub export_path: String,
-    pub file_path: String,
-    pub triage: Triage,
-    pub rule_name: String,
-    pub matched_pattern: String,
-    pub context: Option<String>,
-    pub file_size: u64,
-    pub file_mode: u32,
-    pub file_uid: u32,
-    pub file_gid: u32,
-    pub last_modified: DateTime<Utc>,
-}
-
-/// Owns all sender/receiver pairs for the three pipeline channels.
-/// Destructured during pipeline setup: senders cloned into tasks, receivers moved.
-pub struct PipelineChannels {
-    pub export_tx: Sender<ExportMsg>,
-    pub export_rx: Receiver<ExportMsg>,
-    pub export_meta_tx: Sender<ExportMsg>,
-    pub export_meta_rx: Receiver<ExportMsg>,
-    pub file_tx: Sender<FileMsg>,
-    pub file_rx: Receiver<FileMsg>,
-    pub result_tx: Sender<ResultMsg>,
-    pub result_rx: Receiver<ResultMsg>,
-}
-
-pub const DEFAULT_EXPORT_CHANNEL_BOUND: usize = 5000;
-pub const DEFAULT_FILE_CHANNEL_BOUND: usize = 50000;
-pub const DEFAULT_RESULT_CHANNEL_BOUND: usize = 10000;
-
-impl PipelineChannels {
+impl ExportMsg {
     #[must_use]
-    pub fn new(export_bound: usize, file_bound: usize, result_bound: usize) -> Self {
-        let export_bound = export_bound.max(1);
-        let file_bound = file_bound.max(1);
-        let result_bound = result_bound.max(1);
-        let (export_tx, export_rx) = tokio::sync::mpsc::channel(export_bound);
-        let (export_meta_tx, export_meta_rx) = tokio::sync::mpsc::channel(export_bound);
-        let (file_tx, file_rx) = tokio::sync::mpsc::channel(file_bound);
-        let (result_tx, result_rx) = tokio::sync::mpsc::channel(result_bound);
+    pub fn new(addr: &str, export: ServerPath, version: NfsVersion) -> Self {
+        let addr: Arc<str> = addr.into();
         Self {
-            export_tx,
-            export_rx,
-            export_meta_tx,
-            export_meta_rx,
-            file_tx,
-            file_rx,
-            result_tx,
-            result_rx,
+            host: Arc::clone(&addr),
+            addr,
+            export,
+            version,
+            namespace: ExportNamespace::Export,
+            harvested: Vec::new(),
+            nested: Vec::new(),
         }
     }
 }
 
-impl Default for PipelineChannels {
-    fn default() -> Self {
-        Self::new(
-            DEFAULT_EXPORT_CHANNEL_BOUND,
-            DEFAULT_FILE_CHANNEL_BOUND,
-            DEFAULT_RESULT_CHANNEL_BOUND,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExportNamespace {
+    #[default]
+    Export,
+    /// The NFSv4 pseudo-root: export rules apply to every directory below it.
+    V4PseudoRoot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ExportId(pub u32);
+
+#[derive(Debug)]
+pub(crate) struct ExportCtx {
+    pub id: ExportId,
+    pub host: Arc<str>,
+    pub export: ServerPath,
+    pub kind: ExportKind,
+    pub namespace: ExportNamespace,
+    /// Set once the export cannot be mounted; later files fail fast without I/O.
+    unavailable: OnceLock<NfsError>,
+}
+
+#[derive(Debug)]
+pub(crate) enum ExportKind {
+    Nfs {
+        version: NfsVersion,
+        creds: CredentialSet,
+        conn: HostRef,
+    },
+    Local,
+}
+
+impl ExportCtx {
+    #[must_use]
+    pub(crate) fn nfs(id: ExportId, msg: &ExportMsg, conn: HostRef, cfg: &CredConfig) -> Self {
+        Self {
+            id,
+            host: Arc::clone(&msg.host),
+            export: msg.export.clone(),
+            kind: ExportKind::Nfs {
+                version: msg.version,
+                creds: CredentialSet::from_cfg(cfg, &msg.harvested),
+                conn,
+            },
+            namespace: msg.namespace,
+            unavailable: OnceLock::new(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn local(id: ExportId, host: Arc<str>, root: &LocalRoot) -> Self {
+        Self {
+            id,
+            host,
+            export: root.export(),
+            kind: ExportKind::Local,
+            namespace: ExportNamespace::Export,
+            unavailable: OnceLock::new(),
+        }
+    }
+
+    /// The first export-level error wins.
+    pub(crate) fn mark_unavailable(&self, e: NfsError) {
+        let _ = self.unavailable.set(e);
+    }
+
+    #[must_use]
+    pub(crate) fn unavailable(&self) -> Option<&NfsError> {
+        self.unavailable.get()
+    }
+
+    #[must_use]
+    pub(crate) const fn conn(&self) -> Option<&HostRef> {
+        match &self.kind {
+            ExportKind::Nfs { conn, .. } => Some(conn),
+            ExportKind::Local => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_v4(&self) -> bool {
+        matches!(
+            self.kind,
+            ExportKind::Nfs {
+                version: NfsVersion::V4,
+                ..
+            }
+        )
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn creds(&self) -> Option<&CredentialSet> {
+        match &self.kind {
+            ExportKind::Nfs { creds, .. } => Some(creds),
+            ExportKind::Local => None,
+        }
+    }
+}
+
+/// Local jobs keep the OS path, so non-UTF-8 names still open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FileHandle {
+    Nfs(NfsFh),
+    Local(PathBuf),
+}
+
+/// Walker → Scanner.
+#[derive(Debug)]
+pub(crate) struct FileJob {
+    pub export: Arc<ExportCtx>,
+    /// Absolute: the export joined with the path below it.
+    pub path: ServerPath,
+    pub handle: FileHandle,
+    pub attrs: NfsAttrs,
+    /// The identity that listed the parent directory; tried first.
+    pub listed_as: Option<Arc<AuthCreds>>,
+    /// Released when the job is dropped at its terminal outcome; `None` for jobs no walker
+    /// budgeted (local roots, tests).
+    pub credit: Option<FileCredit>,
+}
+
+impl FileJob {
+    #[must_use]
+    pub(crate) fn file_ref(&self) -> FileRef {
+        FileRef::new(
+            &*self.export.host,
+            self.export.export.clone().without_trailing_slash(),
+            self.path.clone(),
         )
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
+/// Every producer reports through the one sink channel.
+pub(crate) struct PipelineChannels {
+    pub export_tx: Sender<ExportMsg>,
+    pub export_rx: Receiver<ExportMsg>,
+    pub file_tx: Sender<FileJob>,
+    pub file_rx: Receiver<FileJob>,
+    pub sink_tx: SinkTx,
+    pub sink_rx: SinkRx,
+}
 
-    use crate::nfs::{ExportAccessOptions, NfsVersion};
-    use tokio::sync::mpsc::error::TrySendError;
+pub(crate) const DEFAULT_EXPORT_CHANNEL_BOUND: usize = 5000;
+pub(crate) const DEFAULT_FILE_CHANNEL_BOUND: usize = 50000;
 
-    fn make_export_msg(host: &str) -> ExportMsg {
-        ExportMsg {
-            host: host.into(),
-            export_path: "/data".into(),
-            nfs_version: NfsVersion::V3,
-            access_options: ExportAccessOptions::default(),
-            harvested_uids: vec![],
-            misconfigs: vec![],
+impl PipelineChannels {
+    #[must_use]
+    pub(crate) fn new(
+        export_bound: usize,
+        file_bound: usize,
+        sink_bound: usize,
+        counters: Arc<SinkCounters>,
+    ) -> Self {
+        let (export_tx, export_rx) = tokio::sync::mpsc::channel(export_bound.max(1));
+        let (file_tx, file_rx) = tokio::sync::mpsc::channel(file_bound.max(1));
+        let (sink_tx, sink_rx) = sink::channel(sink_bound, counters);
+        Self {
+            export_tx,
+            export_rx,
+            file_tx,
+            file_rx,
+            sink_tx,
+            sink_rx,
         }
     }
 
-    #[tokio::test]
-    async fn bounded_channel_rejects_when_full() {
-        let mut channels = PipelineChannels::new(2, 2, 2);
-
-        channels.export_tx.try_send(make_export_msg("h1")).unwrap();
-        channels.export_tx.try_send(make_export_msg("h2")).unwrap();
-
-        let err = channels
-            .export_tx
-            .try_send(make_export_msg("h3"))
-            .unwrap_err();
-        assert!(matches!(err, TrySendError::Full(_)));
-
-        let received = channels.export_rx.recv().await.unwrap();
-        assert_eq!(received.host, "h1");
-
-        channels.export_tx.try_send(make_export_msg("h3")).unwrap();
-    }
-
-    #[tokio::test]
-    async fn send_blocks_until_receiver_drains() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<ExportMsg>(1);
-
-        // Fill the single slot.
-        tx.send(make_export_msg("first")).await.unwrap();
-
-        // Spawn a task that drains after a brief delay, then receives the second message too.
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let first = rx.recv().await.unwrap();
-            let second = rx.recv().await.unwrap();
-            (first, second)
-        });
-
-        // This send blocks until the spawned task receives "first", freeing the slot.
-        let result = tokio::time::timeout(Duration::from_secs(2), async {
-            tx.send(make_export_msg("second")).await.unwrap();
-        })
-        .await;
-        assert!(result.is_ok(), "send should unblock once receiver drains");
-
-        let (first, second) = handle.await.unwrap();
-        assert_eq!(first.host, "first");
-        assert_eq!(second.host, "second");
+    #[must_use]
+    pub(crate) fn with_counters(counters: Arc<SinkCounters>) -> Self {
+        Self::new(
+            DEFAULT_EXPORT_CHANNEL_BOUND,
+            DEFAULT_FILE_CHANNEL_BOUND,
+            SINK_CHANNEL_BOUND,
+            counters,
+        )
     }
 }

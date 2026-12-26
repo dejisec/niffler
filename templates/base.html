@@ -1,209 +1,34 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <script>
-    (function () {
-        try {
-            var t = localStorage.getItem('niffler-theme');
-            if (t !== 'light' && t !== 'dark') t = 'dark';
-            document.documentElement.setAttribute('data-theme', t);
-        } catch (e) {
-            document.documentElement.setAttribute('data-theme', 'dark');
-        }
-    })();
-    </script>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"historyCacheSize":0,"refreshOnHistoryMiss":true,"selfRequestsOnly":true}'>
     <title>{% block title %}Niffler{% endblock %}</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#x1F943;</text></svg>">
-    <link rel="stylesheet" href="/static/css/niffler.css">
-    <script src="/static/js/htmx.min.js" defer></script>
-    <script>
-    document.addEventListener('htmx:beforeRequest', function() {
-        document.body.classList.add('htmx-request');
-    });
-    document.addEventListener('htmx:afterRequest', function() {
-        document.body.classList.remove('htmx-request');
-    });
-    function toggleDetail(btn, id) {
-        var row = btn.closest('tr');
-        var el = row.nextElementSibling;
-        while (el && !el.classList.contains('detail-row')) el = el.nextElementSibling;
-        if (!el) return;
-        if (el.style.display !== 'none' && el.querySelector('.detail-content')) {
-            el.style.display = 'none';
-            btn.innerHTML = '\u25B6';
-            btn.classList.remove('expanded');
-        } else {
-            el.style.display = '';
-            btn.innerHTML = '\u25BC';
-            btn.classList.add('expanded');
-            if (typeof htmx !== 'undefined') {
-                htmx.ajax('GET', '/api/findings/' + id, {target: el, swap: 'outerHTML'});
-            } else {
-                el.style.display = el.style.display === 'none' ? '' : 'none';
-            }
-        }
-    }
-    function toggleHost(headerEl) {
-        var host = headerEl.dataset.host;
-        if (!host) return;
-        var group = headerEl.parentElement;
-        var exports = group.querySelector('.host-exports');
-        if (!exports) return;
-        if (headerEl.classList.contains('expanded')) {
-            exports.style.display = 'none';
-            headerEl.classList.remove('expanded');
-            return;
-        }
-        exports.style.display = '';
-        headerEl.classList.add('expanded');
-        if (!headerEl.dataset.loaded) {
-            headerEl.dataset.loaded = '1';
-            if (typeof htmx !== 'undefined') {
-                htmx.ajax('GET', '/api/hosts/' + encodeURIComponent(host) + '/exports', {
-                    target: exports,
-                    swap: 'innerHTML'
-                });
-            }
-        }
-    }
-    function toggleTheme() {
-        var root = document.documentElement;
-        var next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-        root.setAttribute('data-theme', next);
-        try { localStorage.setItem('niffler-theme', next); } catch (e) {}
-        var btn = document.getElementById('theme-toggle');
-        if (btn) btn.textContent = next === 'light' ? '☽' : '☀';
-    }
-    document.addEventListener('DOMContentLoaded', function () {
-        var btn = document.getElementById('theme-toggle');
-        if (!btn) return;
-        var cur = document.documentElement.getAttribute('data-theme');
-        btn.textContent = cur === 'light' ? '☽' : '☀';
-    });
-    function _selectedIds() {
-        return Array.prototype.slice
-            .call(document.querySelectorAll('.row-select:checked'))
-            .map(function (c) { return c.value; });
-    }
-    function onRowSelectChange() {
-        var ids = _selectedIds();
-        var hidden = document.getElementById('bulk-ids');
-        if (hidden) hidden.value = ids.join(',');
-        var n = document.getElementById('bulk-count-n');
-        if (n) n.textContent = ids.length;
-        var bar = document.getElementById('bulk-bar');
-        if (bar) bar.style.display = ids.length > 0 ? '' : 'none';
-    }
-    function onSelectAllChange(master) {
-        Array.prototype.slice.call(document.querySelectorAll('.row-select'))
-            .forEach(function (c) { c.checked = master.checked; });
-        onRowSelectChange();
-    }
-    document.addEventListener('htmx:afterSwap', function (e) {
-        if (e.target && e.target.id === 'findings-tbody') {
-            var master = document.getElementById('select-all');
-            if (master) master.checked = false;
-            onRowSelectChange();
-            _kbFocus = -1;
-        }
-    });
-    var _kbFocus = -1;
-    function _rows() {
-        return Array.prototype.slice.call(document.querySelectorAll('#findings-tbody tr.findings-row'));
-    }
-    function _setFocus(i) {
-        var rows = _rows();
-        if (!rows.length) return;
-        if (i < 0) i = 0;
-        if (i > rows.length - 1) i = rows.length - 1;
-        rows.forEach(function (r) { r.classList.remove('kb-focus'); });
-        _kbFocus = i;
-        rows[i].classList.add('kb-focus');
-        rows[i].scrollIntoView({ block: 'nearest' });
-    }
-    function _focusedRow() {
-        var rows = _rows();
-        return (_kbFocus >= 0 && _kbFocus < rows.length) ? rows[_kbFocus] : null;
-    }
-    document.addEventListener('keydown', function (e) {
-        if (!document.getElementById('findings-tbody')) return;
-        var el = e.target;
-        var tag = (el.tagName || '').toLowerCase();
-        if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button' || tag === 'a' || el.isContentEditable) return;
-        if (e.metaKey || e.ctrlKey || e.altKey) return;
-        var row = _focusedRow();
-        switch (e.key) {
-            case 'j': _setFocus(_kbFocus + 1); e.preventDefault(); break;
-            case 'k': _setFocus(_kbFocus < 0 ? _rows().length - 1 : _kbFocus - 1); e.preventDefault(); break;
-            case 'x':
-                if (row) { var c = row.querySelector('.row-select'); if (c) { c.checked = !c.checked; onRowSelectChange(); } }
-                e.preventDefault(); break;
-            case 'e':
-                if (row) { var t = row.querySelector('.expand-toggle'); if (t) t.click(); }
-                e.preventDefault(); break;
-            case 's':
-                if (row) { var s = row.querySelector('.star-btn'); if (s) s.click(); }
-                e.preventDefault(); break;
-            case 'u':
-                if (row) { var rv = row.querySelector('.review-btn'); if (rv) rv.click(); }
-                e.preventDefault(); break;
-            default: break;
-        }
-    });
-    function exportSelected(fmt) {
-        var hidden = document.getElementById('bulk-ids');
-        var ids = hidden ? hidden.value : '';
-        if (!ids) return;
-        window.location = '/api/export/' + fmt + '?ids=' + encodeURIComponent(ids);
-    }
-    function copyToClipboard(btn) {
-        var text = btn.getAttribute('data-copy') || '';
-        var flash = function (msg, ok) {
-            var label = btn.textContent;
-            btn.textContent = msg;
-            if (ok) btn.classList.add('copied');
-            setTimeout(function () { btn.textContent = label; btn.classList.remove('copied'); }, 1200);
-        };
-        var fallback = function () {
-            try {
-                var ta = document.createElement('textarea');
-                ta.value = text;
-                ta.style.position = 'fixed';
-                ta.style.opacity = '0';
-                document.body.appendChild(ta);
-                ta.select();
-                var ok = document.execCommand('copy');
-                document.body.removeChild(ta);
-                flash(ok ? 'Copied' : 'Copy failed', ok);
-            } catch (e) {
-                flash('Copy failed', false);
-            }
-        };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(text).then(function () { flash('Copied', true); }).catch(fallback);
-        } else {
-            fallback();
-        }
-    }
-    </script>
+    {% include "partials/icon.html" %}
+    <script src="{{ chrome.assets.theme_js }}"></script>
+    <link rel="stylesheet" href="{{ chrome.assets.css }}">
+    <script src="{{ chrome.assets.htmx_js }}" defer></script>
+    <script src="{{ chrome.assets.app_js }}" defer></script>
 </head>
-<body>
+<body hx-indicator="body">
+    <a class="skip-link" href="#main">Skip to content</a>
     <div class="htmx-indicator"></div>
     <nav class="nav">
         <span class="nav-brand">NIFFLER</span>
         <ul class="nav-links">
-            <li><a href="/dashboard" class="nav-link{% if active_nav == "dashboard" %} active{% endif %}">Dashboard</a></li>
-            <li><a href="/findings" class="nav-link{% if active_nav == "findings" %} active{% endif %}">Findings</a></li>
-            <li><a href="/hosts" class="nav-link{% if active_nav == "hosts" %} active{% endif %}">Hosts</a></li>
-            <li><a href="/scans" class="nav-link{% if active_nav == "scans" %} active{% endif %}">Scans</a></li>
+            <li><a href="/dashboard{{ chrome.nav_qs }}" class="nav-link{% if chrome.active_nav == "dashboard" %} active{% endif %}"{% if chrome.active_nav == "dashboard" %} aria-current="page"{% endif %} data-scoped-nav>Dashboard</a></li>
+            <li><a href="/findings{{ chrome.nav_qs }}" class="nav-link{% if chrome.active_nav == "findings" %} active{% endif %}"{% if chrome.active_nav == "findings" %} aria-current="page"{% endif %} data-scoped-nav>Findings</a></li>
+            <li><a href="/hosts{{ chrome.nav_qs }}" class="nav-link{% if chrome.active_nav == "hosts" %} active{% endif %}"{% if chrome.active_nav == "hosts" %} aria-current="page"{% endif %} data-scoped-nav>Hosts</a></li>
+            <li><a href="/scans{{ chrome.nav_qs }}" class="nav-link{% if chrome.active_nav == "scans" %} active{% endif %}"{% if chrome.active_nav == "scans" %} aria-current="page"{% endif %} data-scoped-nav>Scans</a></li>
         </ul>
-        <button id="theme-toggle" class="theme-toggle" type="button"
-                onclick="toggleTheme()" aria-label="Toggle light/dark theme">&#9728;</button>
+        {% if chrome.read_only %}<span class="nav-badge" title="Started with --read-only, or the database is not writable">Read-only</span>{% endif %}
+        <button type="button" id="theme-toggle" class="theme-toggle" data-action="theme" aria-label="Toggle light/dark theme"></button>
     </nav>
-    <main class="page">
+    <main id="main" class="page">
         {% block content %}{% endblock %}
     </main>
+    <div id="live" class="sr-only" role="status"></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

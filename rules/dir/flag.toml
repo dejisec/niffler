@@ -5,8 +5,8 @@ match_location = "FileName"
 match_type = "Exact"
 patterns = [".ssh"]
 action = "Snaffle"
-triage = "Red"
-description = "SSH configuration directory -- likely contains private keys"
+triage = "Green"
+description = "Informational: SSH directory -- keys and configs inside are reported by their own rules"
 
 [[rules]]
 name = "InterestingAwsDir"
@@ -15,8 +15,8 @@ match_location = "FileName"
 match_type = "Exact"
 patterns = [".aws"]
 action = "Snaffle"
-triage = "Red"
-description = "AWS credential directory"
+triage = "Green"
+description = "Informational: AWS CLI directory"
 
 [[rules]]
 name = "InterestingKubeDir"
@@ -25,8 +25,8 @@ match_location = "FileName"
 match_type = "Exact"
 patterns = [".kube"]
 action = "Snaffle"
-triage = "Red"
-description = "Kubernetes configuration directory"
+triage = "Green"
+description = "Informational: Kubernetes client directory"
 
 [[rules]]
 name = "InterestingGnupgDir"
@@ -35,8 +35,8 @@ match_location = "FileName"
 match_type = "Exact"
 patterns = [".gnupg"]
 action = "Snaffle"
-triage = "Red"
-description = "GnuPG keyring directory"
+triage = "Green"
+description = "Informational: GnuPG home directory"
 
 [[rules]]
 name = "InterestingPkiDir"
@@ -45,8 +45,8 @@ match_location = "FileName"
 match_type = "Exact"
 patterns = [".pki"]
 action = "Snaffle"
-triage = "Red"
-description = "PKI certificate and key storage directory"
+triage = "Green"
+description = "Informational: NSS/PKI certificate and key database directory"
 
 [[rules]]
 name = "InterestingPasswordStoreDir"
@@ -55,5 +55,5 @@ match_location = "FileName"
 match_type = "Exact"
 patterns = [".password-store"]
 action = "Snaffle"
-triage = "Red"
-description = "pass password manager directory"
+triage = "Green"
+description = "Informational: pass password store -- its entries are GPG-encrypted"

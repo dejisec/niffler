@@ -1,83 +1,84 @@
 {% extends "base.html" %}
+{% import "partials/_macros.html" as m %}
 {% block title %}Dashboard — Niffler{% endblock %}
 {% block content %}
-<h1 class="page-title">Dashboard</h1>
+<div class="page-head">
+    <h1 class="page-title">Dashboard</h1>
+    {% call m::scope_form("/dashboard", scope.options) %}{% endcall %}
+</div>
+{% call m::scope_banner(scope) %}{% endcall %}
 
-{% if let Some(s) = latest_scan %}
-<div class="card latest-scan">
-    <div class="card-header">Latest scan</div>
-    <div class="latest-scan-row">
-        <span class="ls-targets mono">{{ s.display_targets() }}</span>
-        <span class="ls-mode">{{ s.mode }}</span>
-        <span class="scan-status status-{{ s.status }}">{{ s.status }}</span>
-        <span class="ls-stat">{{ s.total_hosts }} hosts</span>
-        <span class="ls-stat">{{ s.total_exports }} exports</span>
-        <span class="ls-stat">{{ s.total_findings }} findings</span>
-        <span class="ls-time text-dim">{{ s.display_started() }} → {{ s.display_completed() }}</span>
+{% if let Some(s) = scope.scan %}
+<div class="card scan-card">
+    <h2 class="card-header">Scan #{{ s.id }}</h2>
+    <div class="scan-card-row">
+        <span class="sc-targets mono" title="{{ s.targets }}">{{ s.targets }}</span>
+        <span class="sc-kind">{{ s.kind }}</span>
+        <span class="scan-status status-{{ s.status_class }}">{{ s.status_label }}</span>
+        <span class="sc-stat">{{ s.hosts }} host{% if s.hosts != 1 %}s{% endif %}</span>
+        <span class="sc-stat">{{ s.exports }} export{% if s.exports != 1 %}s{% endif %}</span>
+        <a class="sc-stat scan-link" href="{{ s.findings_href }}"><span class="sc-findings">{{ s.findings }}</span> finding{% if s.findings != 1 %}s{% endif %}</a>
+        <span class="sc-time text-dim" title="{{ s.started_title }}">{{ s.started }} → {{ s.completed }}</span>
+    </div>
+</div>
+{% else if let Some(a) = v.all %}
+<div class="card scan-card">
+    <h2 class="card-header">All scans</h2>
+    <div class="scan-card-row">
+        <span class="sc-stat">{{ a.scans }} scan{% if a.scans != 1 %}s{% endif %}</span>
+        <span class="sc-stat">{{ a.hosts }} host{% if a.hosts != 1 %}s{% endif %}</span>
+        <span class="sc-stat"><span class="sc-findings">{{ v.total }}</span> unique finding{% if v.total != 1 %}s{% endif %}</span>
     </div>
 </div>
 {% endif %}
 
 <div class="stats-grid">
-    <a href="/findings?triage=Black" class="card stat-card stat-card-link">
-        <div class="stat-number sev-black">{{ count_black }}</div>
-        <div class="stat-label">Black</div>
+    {% for t in v.tiers %}
+    <a href="{{ t.href }}" class="card stat-card stat-card-link">
+        <div class="stat-number sev-{{ t.class }}">{{ t.count }}</div>
+        <div class="stat-label">{{ t.label }}</div>
     </a>
-    <a href="/findings?triage=Red" class="card stat-card stat-card-link">
-        <div class="stat-number sev-red">{{ count_red }}</div>
-        <div class="stat-label">Red</div>
-    </a>
-    <a href="/findings?triage=Yellow" class="card stat-card stat-card-link">
-        <div class="stat-number sev-yellow">{{ count_yellow }}</div>
-        <div class="stat-label">Yellow</div>
-    </a>
-    <a href="/findings?triage=Green" class="card stat-card stat-card-link">
-        <div class="stat-number sev-green">{{ count_green }}</div>
-        <div class="stat-label">Green</div>
-    </a>
+    {% endfor %}
 </div>
 
 <div class="dashboard-grid">
     <div class="card">
-        <div class="card-header">Severity Distribution</div>
-        {% if total > 0 %}
-        <div class="distribution-bar">
-            {% if pct_black > 0.0 %}<div class="seg-black" style="width: {{ pct_black }}%">{% if pct_black >= 8.0 %}{{ pct_black as i64 }}%{% endif %}</div>{% endif %}
-            {% if pct_red > 0.0 %}<div class="seg-red" style="width: {{ pct_red }}%">{% if pct_red >= 8.0 %}{{ pct_red as i64 }}%{% endif %}</div>{% endif %}
-            {% if pct_yellow > 0.0 %}<div class="seg-yellow" style="width: {{ pct_yellow }}%">{% if pct_yellow >= 8.0 %}{{ pct_yellow as i64 }}%{% endif %}</div>{% endif %}
-            {% if pct_green > 0.0 %}<div class="seg-green" style="width: {{ pct_green }}%">{% if pct_green >= 8.0 %}{{ pct_green as i64 }}%{% endif %}</div>{% endif %}
+        <h2 class="card-header">Severity Distribution</h2>
+        {% if v.total > 0 %}
+        <div class="distribution-bar" role="img" aria-label="{{ v.distribution_label }}">
+            {% for t in v.tiers %}{% if t.count > 0 %}<div class="seg-{{ t.class }} pct-{{ t.pct }}" title="{{ t.label }}: {{ t.count }} ({{ t.pct }}%)">{% if t.pct >= 8 %}{{ t.pct }}%{% endif %}</div>{% endif %}{% endfor %}
         </div>
         {% else %}
-        <div class="empty-state">No findings yet</div>
+        <div class="empty-state">No findings</div>
         {% endif %}
     </div>
     <div class="card">
-        <div class="card-header">Top Hosts</div>
-        {% if top_hosts.is_empty() %}
-        <div class="empty-state">No hosts yet</div>
+        <h2 class="card-header">Top Hosts</h2>
+        {% if v.top_hosts.is_empty() %}
+        <div class="empty-state">No hosts with findings</div>
         {% else %}
-        {% for h in top_hosts %}
-        <div class="host-row">
+        {% for h in v.top_hosts %}
+        <a class="host-row" href="{{ h.href }}">
             <span class="host-name">{{ h.host }}</span>
-            <div class="host-bar" style="width: {{ h.bar_pct }}%"></div>
+            <span class="host-bar pct-{{ h.pct }}"></span>
             <span class="host-count">{{ h.count }}</span>
-        </div>
+        </a>
         {% endfor %}
         {% endif %}
     </div>
 </div>
 
 <div class="card">
-    <div class="card-header">Recent Findings</div>
-    {% if recent_findings.is_empty() %}
-    <div class="empty-state">No findings yet</div>
+    <h2 class="card-header">Recent Findings</h2>
+    {% if v.recent.is_empty() %}
+    <div class="empty-state">No findings</div>
     {% else %}
-    {% for f in recent_findings %}
+    {% for f in v.recent %}
     <div class="recent-finding">
-        <span class="badge badge-{{ f.triage|lower }}">{{ f.triage }}</span>
-        <span class="rule">{{ f.rule_name }}</span>
-        <span class="path">{{ f.host }}:{{ f.file_path }}</span>
-        <span class="time" title="{{ f.timestamp }}">{{ f.display_timestamp() }}</span>
+        {% call m::sev_badge(f.sev) %}{% endcall %}
+        <span class="rule">{{ f.rule }}</span>
+        <span class="location" dir="ltr" title="{{ f.location }}">{{ f.host }}:{% call m::path(f.path) %}{% endcall %}</span>
+        <span class="time">{{ f.last_seen }}</span>
     </div>
     {% endfor %}
     {% endif %}

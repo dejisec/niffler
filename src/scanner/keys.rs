@@ -1,130 +1,306 @@
-use ssh_key::PrivateKey;
-use ssh_key::private::KeypairData;
+//! Private-key blocks in decoded text. A content hit whose match overlaps a block's BEGIN line
+//! is labelled with what the file holds, and lowered to Red when every key in it is encrypted.
 
-#[derive(Debug)]
-pub struct KeyFinding {
-    pub key_type: String,
-    pub is_encrypted: bool,
-    pub bits: Option<usize>,
+use std::fmt::Write as _;
+use std::ops::Range;
+
+use memchr::memmem;
+
+use crate::core::{Finding, Triage};
+
+const MAX_KEYS: usize = 16;
+/// Bytes inspected per block.
+const MAX_BLOCK: usize = 64 * 1024;
+const PEM_BEGIN: &[u8] = b"-----BEGIN";
+const PEM_END: &[u8] = b"-----END";
+const PUTTY: &[u8] = b"PuTTY-User-Key-File-";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyKind {
+    OpenSsh { alg: Option<String> },
+    Pkcs1 { alg: &'static str },
+    Pkcs8,
+    Pkcs8Encrypted,
+    Pgp,
+    Putty { alg: Option<String> },
 }
 
-/// Check if data contains an OpenSSH private key.
-/// Returns key metadata if found, None otherwise.
-#[must_use]
-pub fn check_ssh_key(data: &[u8]) -> Option<KeyFinding> {
-    let text = std::str::from_utf8(data).ok()?;
-    let key = PrivateKey::from_openssh(text).ok()?;
-
-    let bits = match key.key_data() {
-        KeypairData::Ed25519(_) => Some(256),
-        _ => None,
-    };
-
-    Some(KeyFinding {
-        key_type: key.algorithm().to_string(),
-        is_encrypted: key.is_encrypted(),
-        bits,
-    })
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyInfo {
+    pub kind: KeyKind,
+    /// `None` when the block could not be parsed far enough to tell.
+    pub encrypted: Option<bool>,
+    /// The BEGIN header (PEM) or first line (PuTTY) in the text.
+    pub begin: Range<usize>,
 }
 
-/// Check if data contains an X.509 private key (PEM format) or DER certificate.
+/// At most `MAX_KEYS`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct KeyReport {
+    pub keys: Vec<KeyInfo>,
+}
+
 #[must_use]
-pub fn check_x509_for_private_key(data: &[u8]) -> Option<KeyFinding> {
-    if let Ok(text) = std::str::from_utf8(data)
-        && text.contains("-----BEGIN")
-        && text.contains("PRIVATE KEY")
-    {
-        // Detect encrypted private keys:
-        // - PKCS#8:  "-----BEGIN ENCRYPTED PRIVATE KEY-----"
-        // - PKCS#1:  "Proc-Type: 4,ENCRYPTED" header in PEM body
-        let is_encrypted = text.contains("ENCRYPTED") || text.contains("Proc-Type: 4,ENCRYPTED");
-        return Some(KeyFinding {
-            key_type: "X.509 Private Key".into(),
-            is_encrypted,
-            bits: None,
-        });
+pub(crate) fn key_blocks(text: &str) -> KeyReport {
+    let bytes = text.as_bytes();
+    let mut pem = memmem::find_iter(bytes, PEM_BEGIN).peekable();
+    let mut putty = memmem::find_iter(bytes, PUTTY).peekable();
+    let mut keys = Vec::new();
+    while keys.len() < MAX_KEYS {
+        let key = match (pem.peek(), putty.peek()) {
+            (None, None) => break,
+            (Some(p), Some(q)) if q < p => putty.next().and_then(|at| putty_block(bytes, at)),
+            (Some(_), _) => pem.next().and_then(|at| pem_block(bytes, at)),
+            (None, Some(_)) => putty.next().and_then(|at| putty_block(bytes, at)),
+        };
+        keys.extend(key);
     }
-
-    // DER certificate detection intentionally omitted: public CA certificates
-    // should not be flagged as private key findings. The classifier's file-name
-    // rules already handle .der/.crt files separately.
-
-    None
+    KeyReport { keys }
 }
 
-/// Check if data contains a PGP private key block.
-///
-/// Encryption is determined by dearmoring the block and inspecting the
-/// secret-key packet's S2K-usage octet. When the packet can't be parsed
-/// (truncated, unsupported version), `is_encrypted` defaults to `false`,
-/// which maps to the higher-severity Black triage in `scan_file()`.
-#[must_use]
-pub fn check_pgp_key(data: &[u8]) -> Option<KeyFinding> {
-    let text = std::str::from_utf8(data).ok()?;
-    if !text.contains("-----BEGIN PGP PRIVATE KEY BLOCK-----") {
+/// Labels `f` and judges its triage by every key in the file, when `matched` (the hit's text
+/// span) overlaps a key's BEGIN line. A file whose keys are all unknown is left alone.
+pub(crate) fn enrich(f: &mut Finding, matched: &Range<usize>, report: &KeyReport) {
+    let keys = &report.keys;
+    let overlaps = |b: &Range<usize>| matched.start < b.end && b.start < matched.end;
+    if !keys.iter().any(|k| overlaps(&k.begin)) || keys.iter().all(|k| k.encrypted.is_none()) {
+        return;
+    }
+    if keys.iter().all(|k| k.encrypted == Some(true)) {
+        f.triage = f.triage.min(Triage::Red);
+    }
+    if let Some(ev) = f.evidence.as_mut() {
+        let mut label = label(keys);
+        label.push('\n');
+        let shift = label.len();
+        ev.context.insert_str(0, &label);
+        ev.span = ev.span.take().map(|s| s.start + shift..s.end + shift);
+    }
+}
+
+fn label(keys: &[KeyInfo]) -> String {
+    if let [key] = keys {
+        let state = match key.encrypted {
+            Some(true) => "encrypted",
+            Some(false) => "unencrypted",
+            None => "encryption unknown",
+        };
+        return format!("[{} private key, {state}]", describe(&key.kind));
+    }
+    let plain = keys.iter().filter(|k| k.encrypted == Some(false)).count();
+    let unknown = keys.iter().filter(|k| k.encrypted.is_none()).count();
+    let mut out = format!("[{} private keys, {plain} unencrypted", keys.len());
+    if unknown > 0 {
+        let _ = write!(out, ", {unknown} unknown");
+    }
+    out.push(']');
+    out
+}
+
+fn describe(kind: &KeyKind) -> String {
+    let with = |name: &str, alg: &Option<String>| match alg {
+        Some(alg) => format!("{name} {alg}"),
+        None => name.to_owned(),
+    };
+    match kind {
+        KeyKind::OpenSsh { alg } => with("OpenSSH", alg),
+        KeyKind::Pkcs1 { alg } => format!("PKCS#1 {alg}"),
+        KeyKind::Pkcs8 | KeyKind::Pkcs8Encrypted => "PKCS#8".to_owned(),
+        KeyKind::Pgp => "PGP".to_owned(),
+        KeyKind::Putty { alg } => with("PuTTY", alg),
+    }
+}
+
+fn line_end(bytes: &[u8], from: usize) -> usize {
+    memchr::memchr(b'\n', &bytes[from..]).map_or(bytes.len(), |i| from + i)
+}
+
+/// `at` is the offset of `-----BEGIN`.
+fn pem_block(bytes: &[u8], at: usize) -> Option<KeyInfo> {
+    let line = &bytes[at..line_end(bytes, at)];
+    let rest = line.get(PEM_BEGIN.len()..)?;
+    let label_start = rest.iter().position(|&b| b != b' ' && b != b'\t')?;
+    if label_start == 0 {
         return None;
     }
-    let is_encrypted = dearmor_pgp(text)
-        .and_then(|packets| secret_key_is_encrypted(&packets))
-        .unwrap_or(false);
-    Some(KeyFinding {
-        key_type: "PGP Private Key".into(),
-        is_encrypted,
-        bits: None,
+    let label_rest = &rest[label_start..];
+    let label_len = memmem::find(label_rest, b"-----")?;
+    let header_end = at + PEM_BEGIN.len() + label_start + label_len + 5;
+    let window = &bytes[header_end..bytes.len().min(header_end.saturating_add(MAX_BLOCK))];
+    let body = &window[..memmem::find(window, PEM_END).unwrap_or(window.len())];
+    let (kind, encrypted) = match &label_rest[..label_len] {
+        b"OPENSSH PRIVATE KEY" => {
+            let (alg, encrypted) = openssh(body);
+            (KeyKind::OpenSsh { alg }, encrypted)
+        }
+        b"RSA PRIVATE KEY" => (
+            KeyKind::Pkcs1 { alg: "RSA" },
+            Some(proc_type_encrypted(body)),
+        ),
+        b"EC PRIVATE KEY" => (
+            KeyKind::Pkcs1 { alg: "EC" },
+            Some(proc_type_encrypted(body)),
+        ),
+        b"DSA PRIVATE KEY" => (
+            KeyKind::Pkcs1 { alg: "DSA" },
+            Some(proc_type_encrypted(body)),
+        ),
+        b"PRIVATE KEY" => (KeyKind::Pkcs8, Some(false)),
+        b"ENCRYPTED PRIVATE KEY" => (KeyKind::Pkcs8Encrypted, Some(true)),
+        b"PGP PRIVATE KEY BLOCK" => (KeyKind::Pgp, pgp_encrypted(body)),
+        _ => return None,
+    };
+    Some(KeyInfo {
+        kind,
+        encrypted,
+        begin: at..header_end,
     })
 }
 
-/// Extract and base64-decode the body of a PGP private-key armor block.
-fn dearmor_pgp(text: &str) -> Option<Vec<u8>> {
-    const BEGIN: &str = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
-    const END: &str = "-----END PGP PRIVATE KEY BLOCK-----";
-    let start = text.find(BEGIN)? + BEGIN.len();
-    let rest = &text[start..];
-    let stop = rest.find(END)?;
-    let mut b64 = String::new();
-    for line in rest[..stop].lines() {
-        let line = line.trim();
-        if line.is_empty() || line.contains(':') || line.starts_with('=') {
-            continue; // blank, armor header, or CRC line
-        }
-        b64.push_str(line);
+/// `at` is the offset of `PuTTY-User-Key-File-`.
+fn putty_block(bytes: &[u8], at: usize) -> Option<KeyInfo> {
+    let end = line_end(bytes, at);
+    let line = trim_cr(&bytes[at..end]);
+    let rest = line.get(PUTTY.len()..)?;
+    if !rest.first()?.is_ascii_digit() {
+        return None;
     }
-    base64_decode(&b64)
+    let alg = memchr::memchr(b':', rest).and_then(|i| token(rest[i + 1..].trim_ascii()));
+    let window = &bytes[end..bytes.len().min(end.saturating_add(MAX_BLOCK))];
+    let mut encrypted = None;
+    for line in window.split(|&b| b == b'\n').skip(1).map(trim_cr) {
+        if line.starts_with(b"Public-Lines:") || line.starts_with(PUTTY) {
+            break;
+        }
+        if let Some(value) = line.strip_prefix(b"Encryption:") {
+            encrypted = Some(value.trim_ascii() != b"none");
+            break;
+        }
+    }
+    Some(KeyInfo {
+        kind: KeyKind::Putty { alg },
+        encrypted,
+        begin: at..end,
+    })
 }
 
-/// Decode standard base64 (RFC 4648), ignoring whitespace and padding.
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u32> {
-        match c {
-            b'A'..=b'Z' => Some(u32::from(c - b'A')),
-            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
-            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
+fn trim_cr(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// An algorithm name as the file gives it.
+fn token(raw: &[u8]) -> Option<String> {
+    let ok = !raw.is_empty() && raw.len() <= 64 && raw.iter().all(u8::is_ascii_graphic);
+    ok.then(|| String::from_utf8_lossy(raw).into_owned())
+}
+
+/// The `openssh-key-v1` header from the decodable base64 prefix: `(public key algorithm,
+/// encrypted)`. Works on truncated blocks and with trailing text.
+fn openssh(body: &[u8]) -> (Option<String>, Option<bool>) {
+    let bin = b64_prefix(body);
+    let Some(rest) = bin.strip_prefix(b"openssh-key-v1\0") else {
+        return (None, None);
+    };
+    let mut r = Reader(rest);
+    let Some(cipher) = r.string().and_then(token) else {
+        return (None, None);
+    };
+    (openssh_alg(&mut r), Some(cipher != "none"))
+}
+
+/// kdfname, kdfoptions, nkeys, then the first public key blob's algorithm string (the blob
+/// may be cut short).
+fn openssh_alg(r: &mut Reader<'_>) -> Option<String> {
+    r.string()?;
+    r.string()?;
+    if r.u32()? == 0 {
+        return None;
     }
-    let mut out = Vec::new();
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for &c in input.as_bytes() {
-        if c == b'=' || c.is_ascii_whitespace() {
+    let len = usize::try_from(r.u32()?).ok()?;
+    let blob = r.0.get(..len).unwrap_or(r.0);
+    Reader(blob).string().and_then(token)
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn u32(&mut self) -> Option<u32> {
+        let (head, tail) = self.0.split_first_chunk::<4>()?;
+        self.0 = tail;
+        Some(u32::from_be_bytes(*head))
+    }
+
+    fn string(&mut self) -> Option<&'a [u8]> {
+        let len = usize::try_from(self.u32()?).ok()?;
+        let (s, tail) = self.0.split_at_checked(len)?;
+        self.0 = tail;
+        Some(s)
+    }
+}
+
+/// PKCS#1 encryption lives in the block's own RFC 1421 headers.
+fn proc_type_encrypted(body: &[u8]) -> bool {
+    for line in body.split(|&b| b == b'\n').map(<[u8]>::trim_ascii) {
+        if line.is_empty() {
             continue;
         }
-        buf = (buf << 6) | val(c)?;
+        let Some(colon) = memchr::memchr(b':', line) else {
+            return false;
+        };
+        let (name, value) = (&line[..colon], &line[colon + 1..]);
+        if name.eq_ignore_ascii_case(b"Proc-Type") {
+            return value
+                .split(|&b| b == b',')
+                .nth(1)
+                .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"ENCRYPTED"));
+        }
+    }
+    false
+}
+
+fn pgp_encrypted(body: &[u8]) -> Option<bool> {
+    let mut b64 = Vec::new();
+    for line in body.split(|&b| b == b'\n').map(<[u8]>::trim_ascii) {
+        if line.is_empty() || line.contains(&b':') {
+            continue;
+        }
+        if line.starts_with(b"=") {
+            break;
+        }
+        b64.extend_from_slice(line);
+    }
+    secret_key_is_encrypted(&b64_prefix(&b64))
+}
+
+/// Standard base64 up to the first byte that is neither base64 nor whitespace.
+fn b64_prefix(input: &[u8]) -> Vec<u8> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for &c in input {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        let Some(v) = val(c) else { break };
+        buf = (buf << 6 | u32::from(v)) & 0xFFFF;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             out.push((buf >> bits) as u8);
         }
     }
-    Some(out)
+    out
 }
 
-/// Parse the first packet; if it's a Secret-Key (tag 5) or Secret-Subkey (tag 7),
-/// return whether its S2K-usage octet marks the key as encrypted.
-///
-/// Returns `None` when the packet isn't a secret key or can't be confidently parsed.
+/// Whether the S2K-usage octet marks the first packet, a Secret-Key (tag 5) or Secret-Subkey (tag
+/// 7), as encrypted. `None` when it is another packet or can't be confidently parsed.
 fn secret_key_is_encrypted(b: &[u8]) -> Option<bool> {
     let mut pos = 0usize;
     let first = *b.first()?;
@@ -179,14 +355,14 @@ fn secret_key_is_encrypted(b: &[u8]) -> Option<bool> {
     Some(*b.get(pos)? != 0)
 }
 
-/// Advance `pos` past one MPI (2-octet bit length + ceil(bits/8) bytes).
+/// An MPI is a 2-octet bit length + ceil(bits/8) bytes.
 fn skip_mpi(b: &[u8], pos: &mut usize) -> Option<()> {
     let bits = (usize::from(*b.get(*pos)?) << 8) | usize::from(*b.get(*pos + 1)?);
     *pos += 2 + bits.div_ceil(8);
     (*pos <= b.len()).then_some(())
 }
 
-/// Advance `pos` past a curve OID (1-octet length + OID bytes).
+/// A curve OID is a 1-octet length + OID bytes.
 fn skip_ecc_oid(b: &[u8], pos: &mut usize) -> Option<()> {
     let len = usize::from(*b.get(*pos)?);
     if len == 0 || len == 0xFF {
@@ -196,7 +372,6 @@ fn skip_ecc_oid(b: &[u8], pos: &mut usize) -> Option<()> {
     (*pos <= b.len()).then_some(())
 }
 
-/// Advance `pos` past the public-key material for the given algorithm.
 fn skip_public_key_material(b: &[u8], pos: &mut usize, algo: u8) -> Option<()> {
     match algo {
         1..=3 => {
@@ -237,251 +412,5 @@ fn skip_public_key_material(b: &[u8], pos: &mut usize, algo: u8) -> Option<()> {
     Some(())
 }
 
-/// Try all key material inspectors in priority order: SSH → X.509 → PGP.
-#[must_use]
-pub fn inspect_key_material(data: &[u8]) -> Option<KeyFinding> {
-    check_ssh_key(data)
-        .or_else(|| check_x509_for_private_key(data))
-        .or_else(|| check_pgp_key(data))
-}
-
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    pub(crate) const UNENCRYPTED_ED25519_KEY: &str = "\
------BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAAAJgAIAxdACAM
-XQAAAAtzc2gtZWQyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYg
-AAAEC2BsIi0QwW2uFscKTUUXNHLsYX4FxlaSDSblbAj7WR7bM+rvN+ot98qgEN796jTiQf
-ZfG1KaT0PtFDJ/XFSqtiAAAAEHVzZXJAZXhhbXBsZS5jb20BAgMEBQ==
------END OPENSSH PRIVATE KEY-----
-";
-
-    pub(crate) const ENCRYPTED_ED25519_KEY: &str = "\
------BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBKH96ujW
-umB6/WnTNPjTeaAAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN
-796jTiQfZfG1KaT0PtFDJ/XFSqtiAAAAoFzvbvyFMhAiwBOXF0mhUUacPUCMZXivG2up2c
-hEnAw1b6BLRPyWbY5cC2n9ggD4ivJ1zSts6sBgjyiXQAReyrP35myYvT/OIB/NpwZM/xIJ
-N7MHSUzlkX4adBrga3f7GS4uv4ChOoxC4XsE5HsxtGsq1X8jzqLlZTmOcxkcEneYQexrUc
-bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=
------END OPENSSH PRIVATE KEY-----
-";
-
-    #[test]
-    fn ssh_key_unencrypted_detected() {
-        let result = check_ssh_key(UNENCRYPTED_ED25519_KEY.as_bytes());
-        let finding = result.expect("should detect unencrypted key");
-        assert!(!finding.is_encrypted);
-        assert!(!finding.key_type.is_empty());
-        assert!(finding.key_type.contains("ed25519"));
-        assert_eq!(finding.bits, Some(256));
-    }
-
-    #[test]
-    fn ssh_key_encrypted_detected() {
-        let result = check_ssh_key(ENCRYPTED_ED25519_KEY.as_bytes());
-        let finding = result.expect("should detect encrypted key");
-        assert!(finding.is_encrypted);
-        assert!(finding.key_type.contains("ed25519"));
-    }
-
-    #[test]
-    fn ssh_key_invalid_data_returns_none() {
-        assert!(check_ssh_key(b"This is not an SSH key").is_none());
-    }
-
-    #[test]
-    fn ssh_key_empty_data_returns_none() {
-        assert!(check_ssh_key(b"").is_none());
-    }
-
-    #[test]
-    fn ssh_key_public_key_returns_none() {
-        let pubkey = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILtMSEnZH0GU89zP user@host";
-        assert!(check_ssh_key(pubkey).is_none());
-    }
-
-    #[test]
-    fn x509_pem_private_key_detected() {
-        let data = b"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg...\n-----END PRIVATE KEY-----\n";
-        let finding = check_x509_for_private_key(data).expect("should detect private key");
-        assert!(!finding.is_encrypted);
-        assert!(finding.key_type.contains("Private Key"));
-    }
-
-    #[test]
-    fn x509_pem_encrypted_private_key_detected() {
-        let data =
-            b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFH...\n-----END ENCRYPTED PRIVATE KEY-----\n";
-        let finding =
-            check_x509_for_private_key(data).expect("should detect encrypted private key");
-        assert!(finding.is_encrypted);
-    }
-
-    #[test]
-    fn x509_pem_rsa_private_key_detected() {
-        let data = b"-----BEGIN RSA PRIVATE KEY-----\nMIIEow...\n-----END RSA PRIVATE KEY-----\n";
-        let finding = check_x509_for_private_key(data).expect("should detect RSA private key");
-        assert!(!finding.is_encrypted);
-        assert!(finding.key_type.contains("Private Key"));
-    }
-
-    #[test]
-    fn x509_pem_ec_private_key_detected() {
-        let data = b"-----BEGIN EC PRIVATE KEY-----\nMHQCAQ...\n-----END EC PRIVATE KEY-----\n";
-        let finding = check_x509_for_private_key(data).expect("should detect EC private key");
-        assert!(finding.key_type.contains("Private Key"));
-    }
-
-    #[test]
-    fn x509_pem_pkcs1_encrypted_via_proc_type() {
-        let data = b"-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,...\n\nMIIEow...\n-----END RSA PRIVATE KEY-----\n";
-        let finding =
-            check_x509_for_private_key(data).expect("should detect PKCS#1 encrypted private key");
-        assert!(
-            finding.is_encrypted,
-            "Proc-Type: 4,ENCRYPTED should be detected as encrypted"
-        );
-    }
-
-    #[test]
-    fn x509_plain_text_returns_none() {
-        assert!(check_x509_for_private_key(b"Just some random text").is_none());
-    }
-
-    #[test]
-    fn x509_pem_certificate_only() {
-        let data = b"-----BEGIN CERTIFICATE-----\nMIIDXTCCA...\n-----END CERTIFICATE-----\n";
-        assert!(
-            check_x509_for_private_key(data).is_none(),
-            "cert-only should return None — classifier handles via rules"
-        );
-    }
-
-    #[test]
-    fn pgp_private_key_detected() {
-        let data = b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBF...\n-----END PGP PRIVATE KEY BLOCK-----\n";
-        let finding = check_pgp_key(data).expect("should detect PGP private key");
-        assert!(finding.key_type.contains("PGP"));
-    }
-
-    #[test]
-    fn pgp_public_key_not_detected() {
-        let data = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: GnuPG v2\n\nmQENBF...\n-----END PGP PUBLIC KEY BLOCK-----\n";
-        assert!(check_pgp_key(data).is_none());
-    }
-
-    #[test]
-    fn pgp_no_match_on_plain_text() {
-        assert!(check_pgp_key(b"Not a PGP key").is_none());
-    }
-
-    #[test]
-    fn pgp_unparseable_defaults_unencrypted() {
-        // Garbage armor body can't be parsed into packets; conservatively report
-        // unencrypted (the higher-severity triage) rather than guessing.
-        let data = b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBF...\n-----END PGP PRIVATE KEY BLOCK-----\n";
-        let finding = check_pgp_key(data).expect("should detect PGP key");
-        assert!(!finding.is_encrypted);
-    }
-
-    fn b64_encode(data: &[u8]) -> String {
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in data.chunks(3) {
-            let b = [
-                chunk[0],
-                *chunk.get(1).unwrap_or(&0),
-                *chunk.get(2).unwrap_or(&0),
-            ];
-            out.push(A[(b[0] >> 2) as usize] as char);
-            out.push(A[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                A[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                A[(b[2] & 0x3f) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
-    }
-
-    fn armor_private_key(packet: &[u8]) -> Vec<u8> {
-        format!(
-            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{}\n-----END PGP PRIVATE KEY BLOCK-----\n",
-            b64_encode(packet)
-        )
-        .into_bytes()
-    }
-
-    /// New-format Secret-Key packet (tag 5), v4 RSA, with the given S2K-usage octet.
-    fn rsa_v4_secret_key(usage: u8) -> Vec<u8> {
-        let body = [
-            0x04, // version 4
-            0x00, 0x00, 0x00, 0x00, // creation time
-            0x01, // algo: RSA
-            0x00, 0x08, 0x01, // MPI n: 8 bits -> 1 byte
-            0x00, 0x08, 0x01, // MPI e: 8 bits -> 1 byte
-            usage,
-        ];
-        let mut packet = vec![0xC5, body.len() as u8];
-        packet.extend_from_slice(&body);
-        packet
-    }
-
-    /// New-format Secret-Key packet (tag 5), v4 EdDSA (has an ECC OID), with usage octet.
-    fn eddsa_v4_secret_key(usage: u8) -> Vec<u8> {
-        let mut body = vec![
-            0x04, // version 4
-            0x00, 0x00, 0x00, 0x00, // creation time
-            0x16, // algo: EdDSA (22)
-            0x09, // OID length
-            0x2B, 0x06, 0x01, 0x04, 0x01, 0xDA, 0x47, 0x0F, 0x01, // Ed25519 OID
-            0x00, 0x08, 0x01, // MPI point: 8 bits -> 1 byte
-        ];
-        body.push(usage);
-        let mut packet = vec![0xC5, body.len() as u8];
-        packet.extend_from_slice(&body);
-        packet
-    }
-
-    #[test]
-    fn pgp_rsa_v4_unencrypted_detected() {
-        let data = armor_private_key(&rsa_v4_secret_key(0x00));
-        let finding = check_pgp_key(&data).expect("should detect PGP key");
-        assert!(!finding.is_encrypted, "usage octet 0 means unencrypted");
-    }
-
-    #[test]
-    fn pgp_rsa_v4_encrypted_detected() {
-        for usage in [0xFE_u8, 0xFF, 0x09] {
-            let data = armor_private_key(&rsa_v4_secret_key(usage));
-            let finding = check_pgp_key(&data).expect("should detect PGP key");
-            assert!(
-                finding.is_encrypted,
-                "usage octet {usage:#x} means encrypted"
-            );
-        }
-    }
-
-    #[test]
-    fn pgp_eddsa_v4_encrypted_detected() {
-        let data = armor_private_key(&eddsa_v4_secret_key(0xFF));
-        let finding = check_pgp_key(&data).expect("should detect PGP key");
-        assert!(finding.is_encrypted, "EdDSA with usage 0xFF is encrypted");
-    }
-
-    #[test]
-    fn pgp_eddsa_v4_unencrypted_detected() {
-        let data = armor_private_key(&eddsa_v4_secret_key(0x00));
-        let finding = check_pgp_key(&data).expect("should detect PGP key");
-        assert!(!finding.is_encrypted);
-    }
-}
+pub(crate) mod tests;

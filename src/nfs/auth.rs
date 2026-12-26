@@ -1,4 +1,7 @@
-/// Credentials for NFS AUTH_SYS authentication.
+/// AUTH_SYS carries at most this many supplementary gids (RFC 5531).
+pub const MAX_AUX_GIDS: usize = 16;
+
+/// The primary gid is always the first supplementary gid.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AuthCreds {
     pub uid: u32,
@@ -8,24 +11,6 @@ pub struct AuthCreds {
 
 impl AuthCreds {
     #[must_use]
-    pub fn root() -> Self {
-        Self {
-            uid: 0,
-            gid: 0,
-            aux_gids: vec![0],
-        }
-    }
-
-    #[must_use]
-    pub fn nobody() -> Self {
-        Self {
-            uid: 65534,
-            gid: 65534,
-            aux_gids: vec![],
-        }
-    }
-
-    #[must_use]
     pub fn new(uid: u32, gid: u32) -> Self {
         Self {
             uid,
@@ -33,42 +18,34 @@ impl AuthCreds {
             aux_gids: vec![gid],
         }
     }
-}
 
-/// Strategy for UID/GID cycling on permission denied.
-#[derive(Debug, Clone)]
-pub struct AuthStrategy {
-    /// Primary credentials (from --uid/--gid flags or default root).
-    pub primary: AuthCreds,
-    /// UID/GID pairs harvested from stat() during discovery.
-    pub harvested: Vec<AuthCreds>,
-    /// Cycle through harvested UIDs on permission denied.
-    pub auto_cycle: bool,
-    /// Max UIDs to try before giving up on a file.
-    pub max_attempts: usize,
-}
-
-impl AuthStrategy {
     #[must_use]
-    pub fn new(primary: AuthCreds) -> Self {
-        Self {
-            primary,
-            harvested: vec![],
-            auto_cycle: true,
-            max_attempts: 5,
-        }
+    pub fn root() -> Self {
+        Self::new(0, 0)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    #[must_use]
+    pub fn nobody() -> Self {
+        Self::new(crate::config::defaults::UID, crate::config::defaults::GID)
+    }
 
-    #[test]
-    fn auth_creds_new_sets_aux_gids() {
-        let creds = AuthCreds::new(1000, 1000);
-        assert_eq!(creds.uid, 1000);
-        assert_eq!(creds.gid, 1000);
-        assert_eq!(creds.aux_gids, vec![1000]);
+    /// Appends `gids` (skipping ones already present), keeping at most [`MAX_AUX_GIDS`].
+    #[must_use]
+    pub fn with_aux(mut self, gids: impl IntoIterator<Item = u32>) -> Self {
+        for g in gids {
+            if self.aux_gids.len() >= MAX_AUX_GIDS {
+                break;
+            }
+            if !self.aux_gids.contains(&g) {
+                self.aux_gids.push(g);
+            }
+        }
+        self
+    }
+
+    /// The gids put on the wire: at most [`MAX_AUX_GIDS`], whatever the field holds.
+    #[must_use]
+    pub fn wire_gids(&self) -> &[u32] {
+        &self.aux_gids[..self.aux_gids.len().min(MAX_AUX_GIDS)]
     }
 }

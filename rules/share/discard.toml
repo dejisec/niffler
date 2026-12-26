@@ -3,21 +3,15 @@ name = "DiscardBoringExports"
 scope = "ShareEnumeration"
 match_location = "ExportPath"
 match_type = "Exact"
-patterns = [
-    "/usr/share", "/var/cache", "/proc", "/sys",
-    "/dev", "/run", "/snap", "/var/log", "/tmp", "/var/tmp",
-]
+patterns = ["/usr/share", "/var/cache", "/proc", "/sys", "/dev", "/run", "/snap"]
 action = "Discard"
-description = "Skip exports of system directories with no credential value"
+description = "Skip exports of system directories with no credential value; /tmp, /var/tmp and /var/log exports are scanned"
 
 [[rules]]
 name = "DiscardSnapshotExports"
 scope = "ShareEnumeration"
 match_location = "ExportPath"
-match_type = "Contains"
-patterns = [
-    "/.snapshot/",
-    "/.snapshot",
-]
+match_type = "Regex"
+patterns = ['(?:^|/)\.snapshots?(?:/|$)']
 action = "Discard"
-description = "Skip NFS snapshot exports (Isilon/NetApp DELL-* snapshots)"
+description = "Skip NFS snapshot exports (Isilon/NetApp .snapshot trees)"

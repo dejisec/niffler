@@ -1,0 +1,10 @@
+# Lets lab tests restart the main NFS server mid-scan. Requests travel through the
+# shared `srv` volume (lab/server/lab-control), so no control port is exposed.
+
+services:
+  nfs-kernel:
+    environment: { LAB_CONTROL_DIR: /srv/control }
+  nfs-ganesha:
+    environment: { LAB_CONTROL_DIR: /srv/control }
+  runner:
+    environment: { NFS_TEST_CONTROL: /srv/control }

@@ -1,122 +1,169 @@
-//! Interactive read-eval loop (rustyline) and non-interactive `-c` runner.
+//! The interactive loop: waits on the line reader while answering its completion queries and
+//! watching for a terminate, then runs each statement of a line through `exec`.
 
-use rustyline::Editor;
-use rustyline::error::ReadlineError;
-use rustyline::history::DefaultHistory;
+use std::time::{Duration, Instant};
 
+use crate::core::display::escape;
 use crate::shell::command::parse;
-use crate::shell::completion::ShellHelper;
-use crate::shell::dispatch::{Outcome, dispatch};
+use crate::shell::error::{Flow, ParseError, ShellError};
+use crate::shell::exec::{Exec, exec};
+use crate::shell::lex::split_statements;
+use crate::shell::line_reader::{LineReader, ReaderConfig, ReaderEvent, TermGuard};
+use crate::shell::out::Out;
 use crate::shell::session::Session;
+use crate::shell::{ShellControl, ShellExit};
 
-/// Run a `;`/newline-separated script, returning all collected output. Stops at
-/// `quit`. Command errors are reported inline and do not abort the run.
-pub async fn run_script(session: &mut Session, script: &str) -> String {
-    let mut out = String::new();
-    for raw in script.split([';', '\n']) {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        match parse(line) {
-            Err(e) => out.push_str(&format!("error: {e}\n")),
-            Ok(cmd) => match dispatch(session, cmd).await {
-                Ok(Outcome::Exit) => break,
-                Ok(Outcome::Print(text)) => {
-                    if !text.is_empty() {
-                        out.push_str(&text);
-                        out.push('\n');
-                    }
-                }
-                Err(e) => out.push_str(&format!("error: {e}\n")),
-            },
-        }
-    }
-    out
+/// How long the prompt waits for the previous command's output to reach the terminal.
+const PROMPT_FLUSH: Duration = Duration::from_secs(5);
+/// Longest prompt; longer ones keep their end.
+const PROMPT_MAX: usize = 60;
+
+pub(crate) async fn run(
+    sh: &mut Session,
+    out: &Out,
+    ctl: &mut ShellControl,
+) -> Result<ShellExit, ShellError> {
+    let _term = TermGuard::capture();
+    let shell = &sh.config().shell;
+    let reader = LineReader::spawn(ReaderConfig {
+        history: shell.history_path(),
+        completion_timeout: Duration::from_millis(shell.completion_timeout_ms),
+    })?;
+    out.note(&greeting(sh));
+    run_with(sh, out, ctl, reader).await
 }
 
-fn history_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".niffler_history"))
+pub(crate) fn greeting(sh: &Session) -> String {
+    let id = sh.identity();
+    let place = match (sh.target(), sh.mounted()) {
+        (Some(t), Some(m)) => format!(
+            "{}:{} mounted over NFS{} as uid {} gid {}",
+            escape(&t.label),
+            m.export(),
+            m.version().as_str(),
+            id.uid,
+            id.gid
+        ),
+        (Some(t), None) => format!(
+            "{}, nothing mounted (exports, mount <export>)",
+            escape(&t.label)
+        ),
+        (None, _) => "No server chosen (open <host>)".into(),
+    };
+    format!("{place}. help lists commands, Ctrl-D leaves.")
 }
 
-/// Run the interactive rustyline loop until EOF/quit.
-pub async fn run_interactive(session: &mut Session) -> anyhow::Result<()> {
-    let mut editor: Editor<ShellHelper, DefaultHistory> = Editor::new()?;
-    editor.set_helper(Some(ShellHelper));
-    let hist = history_path();
-    if let Some(ref hp) = hist {
-        let _ = editor.load_history(hp);
+enum LineEnd {
+    Continue,
+    Quit,
+    Terminated,
+}
+
+pub(crate) async fn run_with(
+    sh: &mut Session,
+    out: &Out,
+    ctl: &mut ShellControl,
+    mut reader: LineReader,
+) -> Result<ShellExit, ShellError> {
+    if let Some(w) = reader.load_warning.take() {
+        out.warn(&w);
     }
+    let quiet = Out::discard()?;
     loop {
-        let prompt = format!("niffler:{}> ", session.cwd_path());
-        match editor.readline(&prompt) {
-            Ok(line) => {
-                let _ = editor.add_history_entry(line.as_str());
-                match parse(&line) {
-                    Err(e) => eprintln!("error: {e}"),
-                    Ok(cmd) => match dispatch(session, cmd).await {
-                        Ok(Outcome::Exit) => break,
-                        Ok(Outcome::Print(text)) => {
-                            if !text.is_empty() {
-                                println!("{text}");
-                            }
-                        }
-                        Err(e) => eprintln!("error: {e}"),
-                    },
-                }
+        out.flush(PROMPT_FLUSH);
+        reader.read(prompt(sh), sh.local_dir().to_path_buf())?;
+        let ev = loop {
+            tokio::select! {
+                biased;
+                () = ctl.terminate.cancelled() => return Ok(ShellExit::Interrupted),
+                Some(q) = reader.queries.recv() => sh.complete_query(q, &quiet).await,
+                ev = reader.events.recv() => match ev {
+                    Some(ReaderEvent::HistoryWarning(w)) => out.warn(&w),
+                    ev => break ev,
+                },
             }
-            Err(ReadlineError::Interrupted) => continue,
-            Err(ReadlineError::Eof) => break,
-            Err(e) => return Err(e.into()),
+        };
+        match ev {
+            Some(ReaderEvent::Line(line)) => match run_line(sh, out, ctl, &line).await {
+                LineEnd::Continue => {}
+                LineEnd::Quit => return Ok(ShellExit::Ok),
+                LineEnd::Terminated => return Ok(ShellExit::Interrupted),
+            },
+            Some(ReaderEvent::Interrupted) => {}
+            Some(ReaderEvent::Eof) => return Ok(ShellExit::Ok),
+            Some(ReaderEvent::Failed(e)) => return Err(ShellError::Terminal(e)),
+            Some(ReaderEvent::HistoryWarning(_)) | None => {
+                return Err(ShellError::Terminal("line reader stopped".into()));
+            }
         }
     }
-    if let Some(ref hp) = hist {
-        let _ = editor.save_history(hp);
-    }
-    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::nfs::connector::MockNfsConnector;
-    use crate::nfs::ops::MockNfsOps;
-    use crate::nfs::{AuthCreds, ConnectorFactory, NfsFh, NfsVersion};
-    use crate::shell::session::Session;
-    use std::sync::Arc;
-
-    fn session() -> Session {
-        let mut conn = MockNfsConnector::new();
-        conn.expect_connect().returning(|_, _, _| {
-            let mut ops = MockNfsOps::new();
-            ops.expect_root_handle().return_const(NfsFh::new(vec![0]));
-            Ok(Box::new(ops))
-        });
-        let factory = ConnectorFactory::uniform(Arc::new(conn));
-        let mut s = Session::new(factory, AuthCreds::new(1000, 1000), NfsVersion::V3);
-        s.set_host("h".into());
-        s
+/// The first statement that fails stops the rest of the line.
+async fn run_line(sh: &mut Session, out: &Out, ctl: &mut ShellControl, line: &str) -> LineEnd {
+    let since = Instant::now();
+    let stmts = match split_statements(line) {
+        Ok(stmts) => stmts,
+        Err(e) => {
+            out.error(&ParseError::from(e).to_string());
+            return LineEnd::Continue;
+        }
+    };
+    for stmt in &stmts {
+        let cmd = match parse(stmt) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                out.error(&e.to_string());
+                break;
+            }
+        };
+        let stop = match exec(sh, cmd, out, ctl, since).await {
+            Exec::Done(Ok(Flow::Quit)) => return LineEnd::Quit,
+            Exec::Done(Ok(Flow::Continue)) => false,
+            Exec::Done(Err(ShellError::Cancelled)) => {
+                out.note("interrupted");
+                true
+            }
+            Exec::Done(Err(e)) => {
+                out.error(&e.to_string());
+                true
+            }
+            Exec::Aborted => {
+                out.error("aborted");
+                true
+            }
+        };
+        if ctl.terminate.is_cancelled() {
+            return LineEnd::Terminated;
+        }
+        if stop {
+            break;
+        }
     }
+    LineEnd::Continue
+}
 
-    #[tokio::test]
-    async fn runs_semicolon_separated_script() {
-        let mut s = session();
-        let out = run_script(&mut s, "open h2; status").await;
-        assert!(out.contains("h2"));
-    }
+/// `niffler host:export cwd> `, `niffler host> ` or `niffler> `; escaped, and cut on the
+/// left to [`PROMPT_MAX`] chars.
+pub(crate) fn prompt(sh: &Session) -> String {
+    let place = match (sh.target(), sh.mounted()) {
+        (Some(t), Some(m)) => format!(
+            "{}:{} {}",
+            escape(&t.label),
+            m.export(),
+            m.cwd().node().path.display()
+        ),
+        (Some(t), None) => escape(&t.label).into_owned(),
+        (None, _) => return "niffler> ".into(),
+    };
+    keep_end(format!("niffler {place}> "), PROMPT_MAX)
+}
 
-    #[tokio::test]
-    async fn stops_on_quit() {
-        let mut s = session();
-        let out = run_script(&mut s, "status; quit; open SHOULD_NOT_RUN").await;
-        assert!(!out.contains("SHOULD_NOT_RUN"));
+fn keep_end(s: String, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s;
     }
-
-    #[tokio::test]
-    async fn reports_command_errors_without_aborting() {
-        let mut s = session();
-        let out = run_script(&mut s, "frobnicate; status").await;
-        assert!(out.contains("error"));
-        assert!(out.contains("uid/gid"));
-    }
+    let tail: String = s.chars().skip(n - (max - 1)).collect();
+    format!("…{tail}")
 }

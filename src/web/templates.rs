@@ -1,145 +1,122 @@
 use askama::Template;
-use askama_web::WebTemplate;
 
-use super::db::{Finding, HostCount, Scan};
+use super::assets::{AssetUrls, urls};
+use super::scope::ScopeView;
+use super::view::{
+    DashboardView, FindingDetailView, FindingsView, HostExportView, HostView, ScanView, ToggleView,
+};
+use crate::store::FindingId;
 
-pub struct DashboardHost {
-    pub host: String,
-    pub count: u64,
-    pub bar_pct: f64,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "dashboard.html")]
-pub struct DashboardTemplate {
+pub(crate) struct Chrome {
     pub active_nav: &'static str,
-    pub count_black: u64,
-    pub count_red: u64,
-    pub count_yellow: u64,
-    pub count_green: u64,
-    pub total: u64,
-    pub pct_black: f64,
-    pub pct_red: f64,
-    pub pct_yellow: f64,
-    pub pct_green: f64,
-    pub top_hosts: Vec<DashboardHost>,
-    pub recent_findings: Vec<Finding>,
-    pub latest_scan: Option<Scan>,
+    pub nav_qs: String,
+    pub assets: &'static AssetUrls,
+    pub read_only: bool,
 }
 
-#[derive(Template, WebTemplate)]
-#[template(path = "findings.html")]
-pub struct FindingsTemplate {
-    pub active_nav: &'static str,
-    pub findings: Vec<Finding>,
-    pub total: u64,
-    pub page: u64,
-    pub per_page: u64,
-    pub total_pages: u64,
-    pub showing_start: u64,
-    pub showing_end: u64,
-    pub hosts: Vec<String>,
-    pub rules: Vec<String>,
-    pub is_fragment: bool,
-    pub current_triage: String,
-    pub current_host: String,
-    pub current_rule: String,
-    pub current_q: String,
-    pub current_sort: String,
-    pub current_dir: String,
-    pub current_show: String,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "partials/findings_rows.html")]
-pub struct FindingsRowsTemplate {
-    pub findings: Vec<Finding>,
-    pub total: u64,
-    pub page: u64,
-    pub per_page: u64,
-    pub total_pages: u64,
-    pub showing_start: u64,
-    pub showing_end: u64,
-    pub hosts: Vec<String>,
-    pub rules: Vec<String>,
-    pub is_fragment: bool,
-    pub current_triage: String,
-    pub current_host: String,
-    pub current_rule: String,
-    pub current_q: String,
-    pub current_sort: String,
-    pub current_dir: String,
-    pub current_show: String,
-}
-
-pub struct HostExportDetail {
-    pub export_path: String,
-    pub count: u64,
-    pub bar_pct: f64,
-    pub nfs_version: Option<String>,
-    pub allowed_hosts: Option<String>,
-    pub misconfigs: Vec<String>,
-    pub findings: Vec<Finding>,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "hosts.html")]
-pub struct HostsTemplate {
-    pub active_nav: &'static str,
-    pub hosts: Vec<HostCount>,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "partials/host_exports.html")]
-pub struct HostExportsTemplate {
-    pub exports: Vec<HostExportDetail>,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "scans.html")]
-pub struct ScansTemplate {
-    pub active_nav: &'static str,
-    pub scans: Vec<Scan>,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "partials/finding_detail.html")]
-pub struct FindingDetailTemplate {
-    pub finding: Finding,
-    pub permissions: String,
-    pub note: String,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "partials/note_saved.html")]
-pub struct NoteSavedTemplate {
-    pub saved: bool,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "partials/star_button.html")]
-pub struct StarButtonTemplate {
-    pub id: i64,
-    pub starred: bool,
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "partials/review_button.html")]
-pub struct ReviewButtonTemplate {
-    pub id: i64,
-    pub reviewed: bool,
-}
-
-/// Convert a Unix file mode integer to rwx string (e.g., 0o644 → "rw-r--r--").
-#[must_use]
-pub fn format_mode(mode: i64) -> String {
-    let m = mode as u32;
-    let mut s = String::with_capacity(9);
-    for shift in [6, 3, 0] {
-        let bits = (m >> shift) & 0o7;
-        s.push(if bits & 4 != 0 { 'r' } else { '-' });
-        s.push(if bits & 2 != 0 { 'w' } else { '-' });
-        s.push(if bits & 1 != 0 { 'x' } else { '-' });
+impl Chrome {
+    #[must_use]
+    pub(crate) fn new(active_nav: &'static str, nav_qs: String, read_only: bool) -> Self {
+        Self {
+            active_nav,
+            nav_qs,
+            assets: urls(),
+            read_only,
+        }
     }
-    s
+
+    #[must_use]
+    pub(crate) fn bare() -> Self {
+        Self::new("", String::new(), false)
+    }
+}
+
+#[derive(Template)]
+#[template(path = "dashboard.html")]
+pub(crate) struct DashboardPage {
+    pub chrome: Chrome,
+    pub scope: ScopeView,
+    pub v: DashboardView,
+}
+
+#[derive(Template)]
+#[template(path = "findings.html")]
+pub(crate) struct FindingsPage {
+    pub chrome: Chrome,
+    pub v: FindingsView,
+}
+
+#[derive(Template)]
+#[template(path = "partials/findings_fragment.html")]
+pub(crate) struct FindingsFragment {
+    pub v: FindingsView,
+}
+
+#[derive(Template)]
+#[template(path = "hosts.html")]
+pub(crate) struct HostsPage {
+    pub chrome: Chrome,
+    pub scope: ScopeView,
+    pub hosts: Vec<HostView>,
+}
+
+#[derive(Template)]
+#[template(path = "partials/host_exports.html")]
+pub(crate) struct HostExportsFragment {
+    pub exports: Vec<HostExportView>,
+}
+
+#[derive(Template)]
+#[template(path = "scans.html")]
+pub(crate) struct ScansPage {
+    pub chrome: Chrome,
+    pub scans: Vec<ScanView>,
+}
+
+#[derive(Template)]
+#[template(path = "partials/finding_detail.html")]
+pub(crate) struct FindingDetailFragment {
+    pub d: FindingDetailView,
+}
+
+#[derive(Template)]
+#[template(path = "partials/note_saved.html")]
+pub(crate) struct NoteSaved;
+
+#[derive(Template)]
+#[template(path = "partials/star_button.html")]
+pub(crate) struct StarButton {
+    pub id: FindingId,
+    pub star: ToggleView,
+}
+
+#[derive(Template)]
+#[template(path = "partials/review_button.html")]
+pub(crate) struct ReviewButton {
+    pub id: FindingId,
+    pub review: ToggleView,
+}
+
+#[derive(Template)]
+#[template(path = "error.html")]
+pub(crate) struct ErrorPage {
+    pub chrome: Chrome,
+    pub status: u16,
+    pub title: &'static str,
+    pub message: String,
+}
+
+#[derive(Template)]
+#[template(path = "auth/unauthorized.html")]
+pub(crate) struct UnauthorizedPage {
+    pub css: &'static str,
+    pub theme_js: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "auth/landing.html")]
+pub(crate) struct LandingPage {
+    pub css: &'static str,
+    pub theme_js: &'static str,
+    pub target: String,
 }

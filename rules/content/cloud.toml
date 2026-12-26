@@ -4,40 +4,42 @@ scope = "ContentsEnumeration"
 match_location = "FileContentAsString"
 match_type = "Regex"
 patterns = [
-    'AKIA[0-9A-Z]{16}',
-    '(?i)aws_secret_access_key\s*[=:]\s*[A-Za-z0-9/+=]{40}',
-    '(?i)aws_session_token\s*[=:]\s*[A-Za-z0-9/+=]{16,}',
-    '(?i)private_key_id\s*[":]\s*[a-f0-9]{40}',
-    "(?i)azure[_.]?(tenant|client|subscription)[_.]?id\\s*[=:]\\s*[\"']?[0-9a-f-]{36}",
-    "(?i)client_secret\\s*[=:]\\s*[\"']?[A-Za-z0-9\\-._~]{32,}",
+    '\b(?:AKIA|ASIA)[0-9A-Z]{16}\b',
+    '(?i)aws_?secret_?access_?key["\x27\]]*[ \t]*(?:=>|[:?]?=|:)[ \t]*["\x27]?(?P<secret>[A-Za-z0-9/+=]{40})(?:[^A-Za-z0-9/+=]|$)',
+    '(?i)aws_?session_?token["\x27\]]*[ \t]*(?:=>|[:?]?=|:)[ \t]*["\x27]?(?P<secret>[A-Za-z0-9/+=]{100,})',
+    '"private_key_id"\s*:\s*"(?P<secret>[a-f0-9]{40})"',
+    '"refresh_token"\s*:\s*"(?P<secret>1//[A-Za-z0-9_-]{20,})"',
     '[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34}',
-    '(?i)\bsk_live_[A-Za-z0-9]{24,}',
-    '\bsk_test_[A-Za-z0-9]{24,}',
-    '\brk_(live|test|prod)_[A-Za-z0-9]{20,}',
-    '\bsk_prod_[A-Za-z0-9]{20,}',
-    '\bAIza[0-9A-Za-z_-]{35}\b',
-    'dop_v1_[a-f0-9]{64}',
+    '(?i)\bAccountKey=(?P<secret>[A-Za-z0-9+/]{86}==)',
+    '(?i)[?&;]sig=(?P<secret>[A-Za-z0-9%+/]{40,})',
+    '\b[rs]k_(?:live|test|prod)_[A-Za-z0-9]{20,}',
+    '\b(?P<secret>AIza[0-9A-Za-z_-]{35})(?:[^A-Za-z0-9_-]|$)',
+    '\bdop_v1_[a-f0-9]{64}\b',
 ]
 action = "Snaffle"
 triage = "Red"
-skip_comments = true
-exclude_patterns = [
-    '(?i)(example|sample|placeholder|your.?key|test.?key|dummy|CHANGE.?ME)',
-    '(?i)AKIAIOSFODNN7EXAMPLE',
-    '(?i)x{4,}',
-]
-max_size = 1048576
+exclude_values = ['(?i)example|sample|placeholder|dummy|changeme|redacted|x{4,}|your[_-]?(?:key|secret)']
 context_bytes = 200
-description = "Cloud provider credentials -- AWS keys, GCP private key IDs, Azure tokens"
+description = "Cloud credentials -- AWS AKIA/ASIA key ids, secret keys and session tokens, GCP key ids and refresh tokens, Azure AD client secrets, storage AccountKey and SAS sig, Stripe, Google API, DigitalOcean"
+
+[[rules]]
+name = "AzureIdentifiers"
+scope = "ContentsEnumeration"
+match_location = "FileContentAsString"
+match_type = "Regex"
+patterns = ['(?i)azure[_.]?(?:tenant|client|subscription)[_.]?id["\x27\]]*[ \t]*(?:=>|[:?]?=|:)[ \t]*["\x27]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}']
+action = "Snaffle"
+triage = "Green"
+context_bytes = 200
+description = "Azure tenant, client and subscription ids -- identifiers, not secrets"
 
 [[rules]]
 name = "GcpServiceAccountStructure"
 scope = "ContentsEnumeration"
 match_location = "FileContentAsString"
 match_type = "Regex"
-patterns = ["(?i)\"type\"\\s*:\\s*\"service_account\""]
+patterns = ['(?i)"type"\s*:\s*"service_account"']
 action = "Snaffle"
 triage = "Yellow"
-max_size = 1048576
 context_bytes = 200
 description = "GCP service account JSON structure indicator"

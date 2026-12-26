@@ -1,72 +1,104 @@
 [package]
 name = "niffler"
-version = "1.2.0"
+version = "2.0.0"
 edition = "2024"
 description = "NFS share secret finder and interactive client"
 license = "MIT"
+repository = "https://github.com/dejisec/niffler"
+readme = "README.md"
+publish = false
 rust-version = "1.95"
 
 [[bin]]
 name = "niffler"
-path = "src/main.rs"
+path = "src/bin/niffler/main.rs"
+
+[[test]]
+name = "live"
+path = "tests/live/main.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
+required-features = ["test-support"]
 
 [features]
-default = []
-testing = ["dep:mockall"]
+default = ["nfs4"]
+# NFSv4 through libnfs (needs libnfs >= 8.0 development files and a C compiler).
+nfs4 = ["dep:dashmap"]
+test-support = ["dep:tempfile"]
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["rt"] }        
-nfs3_client = { version = "0.8", features = ["tokio"] }
-tokio-stream = "0.1"                                        
-ipnet = "2"                                                  
-toml = "1"                                                   
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"                                             
-regex = "1"                   
-aho-corasick = "1"            
-globset = "0.4"               
-ssh-key = "0.6"                  
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-stream = { version = "0.1", default-features = false }
+ipnet = "2"
+toml = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+regex = "1"
+regex-syntax = "0.8"
+memchr = "2"
+aho-corasick = "1"
+globset = "0.4"
 async-trait = "0.1"
-clap = { version = "4", features = ["derive", "env"] }
-tracing = "0.1"                                              
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-colored = "3"
-ratatui = "0.29"
-crossterm = "0.28"
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
+anstyle = "1"
+unicode-width = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
-csv = "1"                                                    
-thiserror = "2"       
-anyhow = "1"          
-walkdir = "2"         
-bytesize = "2"        
-dashmap = "6"
+csv = "1"
+thiserror = "2"
+anyhow = "1"
+walkdir = "3"
+bytesize = "2"
+dashmap = { version = "6", optional = true }
 fastrand = "2"
 libc = "0.2"
-tokio-socks = "0.5"
+socket2 = { version = "0.6", features = ["all"] }
 axum = "0.8"
-askama = "0.15"
-askama_web = { version = "0.15", features = ["axum-0.8"] }
-rusqlite = { version = "0.37", features = ["bundled-full"] }
-tokio-rusqlite = { version = "0.7", features = ["bundled-full"] }
-tower-http = { version = "0.6", features = ["compression-gzip"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
+tower-http = { version = "0.7", features = ["compression-gzip", "trace"] }
+getrandom = "0.4"
+askama = "0.16"
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+tokio-rusqlite = "0.11"
 rust-embed = "8"
-mockall = { version = "0.14", optional = true }
-rustyline = "15"
+rustyline = "19"
+tempfile = { version = "3", optional = true }
+clap_complete = "4.6.12"
+clap_mangen = { version = "0.3.4", features = ["env"] }
 
 [build-dependencies]
+cc = "1"
 pkg-config = "0.3"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
-assert_cmd = "2"
-predicates = "3"
-tokio-test = "0.4"
 tower = { version = "0.5", features = ["util"] }
-niffler = { path = ".", features = ["testing"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+
+[lints.cargo]
+unused_dependencies = "deny"
 
 [profile.release]
-opt-level = "z"
 lto = true
 codegen-units = 1
-strip = true                                                
+strip = true
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3

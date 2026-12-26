@@ -1,21 +1,29 @@
+{% import "partials/_macros.html" as m -%}
 {% if exports.is_empty() %}
 <div class="empty-state">No exports found</div>
 {% else %}
 {% for e in exports %}
 <div class="export-item">
-    <span class="export-path">{{ e.export_path }}</span>
+    <span class="export-path">{{ e.export }}</span>
     {% if let Some(v) = e.nfs_version %}<span class="export-meta">{{ v }}</span>{% endif %}
-    {% for m in e.misconfigs %}<span class="misconfig-badge misconfig-{{ m }}">{{ m }}</span>{% endfor %}
-    {% if let Some(a) = e.allowed_hosts %}<span class="export-meta" title="allowed hosts">{{ a }}</span>{% endif %}
-    <span class="export-bar" style="width: {{ e.bar_pct }}%"></span>
+    {% if let Some(b) = e.walk %}{% call m::badge_note(b, "scan-status status") %}{% endcall %}{% endif %}
+    {% for b in e.misconfigs %}{% call m::badge_note(b, "misconfig-badge misconfig") %}{% endcall %}{% endfor %}
+    {% for b in e.flags %}{% call m::badge(b, "flag-badge misconfig") %}{% endcall %}{% endfor %}
+    {% if let Some(a) = e.allowed_hosts %}<span class="badge-note">allowed hosts</span> <span class="export-meta export-allowed">{{ a }}</span>{% endif %}
+    <span class="export-track"><span class="export-bar pct-{{ e.pct }}"></span></span>
     <span class="export-count">{{ e.count }} finding{% if e.count != 1 %}s{% endif %}</span>
 </div>
-{% for f in e.findings %}
-<div class="export-item" style="padding-left: 2rem;">
-    <span class="badge badge-{{ f.triage|lower }}">{{ f.triage }}</span>
-    <span class="export-path">{{ f.file_path }}</span>
-    <span class="export-count">{{ f.rule_name }}</span>
+{% for f in e.top %}
+<div class="export-item export-finding">
+    {% call m::sev_badge(f.sev) %}{% endcall %}
+    <span class="export-path" title="{{ f.path.full }}">{% call m::path(f.path) %}{% endcall %}</span>
+    <span class="export-count">{{ f.rule }}</span>
 </div>
 {% endfor %}
+{% if e.more > 0 %}
+<div class="export-item export-finding export-more">
+    <a class="scan-link" href="{{ e.all_href }}">View all {{ e.count }} findings &rarr;</a>
+</div>
+{% endif %}
 {% endfor %}
 {% endif %}

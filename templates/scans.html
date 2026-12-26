@@ -6,35 +6,39 @@
 {% if scans.is_empty() %}
 <div class="empty-state">No scans found</div>
 {% else %}
+<div class="table-scroll">
 <table class="data-table">
     <thead>
         <tr>
             <th>ID</th>
             <th>Status</th>
-            <th>Mode</th>
+            <th>Kind</th>
             <th>Targets</th>
             <th>Started</th>
             <th>Completed</th>
             <th>Hosts</th>
             <th>Exports</th>
             <th>Findings</th>
+            <th>Dashboard</th>
         </tr>
     </thead>
     <tbody>
     {% for s in scans %}
         <tr class="scan-row">
             <td>{{ s.id }}</td>
-            <td><span class="scan-status status-{{ s.status }}">{{ s.status }}</span></td>
-            <td>{{ s.mode }}</td>
-            <td class="mono">{{ s.display_targets() }}</td>
-            <td class="text-dim" title="{{ s.started_at }}">{{ s.display_started() }}</td>
-            <td class="text-dim">{{ s.display_completed() }}</td>
-            <td>{{ s.total_hosts }}</td>
-            <td>{{ s.total_exports }}</td>
-            <td><a class="scan-link" href="/findings?scan_id={{ s.id }}">{{ s.total_findings }}</a></td>
+            <td><span class="scan-status status-{{ s.status_class }}">{{ s.status_label }}</span></td>
+            <td class="scan-kind">{{ s.kind }}</td>
+            <td class="cell-targets mono" title="{{ s.targets }}">{{ s.targets }}</td>
+            <td class="cell-date" title="{{ s.started_title }}">{{ s.started }}</td>
+            <td class="cell-date">{{ s.completed }}</td>
+            <td>{{ s.hosts }}</td>
+            <td>{{ s.exports }}</td>
+            <td><a class="scan-link" href="{{ s.findings_href }}">{{ s.findings }}</a></td>
+            <td><a class="scan-link" href="{{ s.dashboard_href }}">Dashboard</a></td>
         </tr>
     {% endfor %}
     </tbody>
 </table>
+</div>
 {% endif %}
 {% endblock %}

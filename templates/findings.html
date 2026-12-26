@@ -1,180 +1,46 @@
 {% extends "base.html" %}
+{% import "partials/_macros.html" as m %}
 {% block title %}Findings — Niffler{% endblock %}
 {% block content %}
 <h1 class="page-title">Findings</h1>
+{% if let Some(s) = v.scope %}{% call m::scope_banner(s) %}{% endcall %}{% endif %}
 
-<script>
-function setShow(btn, value) {
-    document.getElementById('show-input').value = value;
-    btn.parentElement.querySelectorAll('.show-toggle-btn').forEach(function(b) {
-        b.classList.remove('active');
-    });
-    btn.classList.add('active');
-}
-function setSort(column) {
-    var si = document.getElementById('sort-input');
-    var di = document.getElementById('dir-input');
-    if (si.value === column) {
-        di.value = di.value === 'asc' ? 'desc' : 'asc';
-    } else {
-        si.value = column;
-        di.value = 'desc';
-    }
-    updateSortIndicators();
-}
-// The findings sort swaps only #findings-tbody, leaving the <thead> untouched.
-// Mirror the active column/direction here so the arrow tracks clicks too.
-function updateSortIndicators() {
-    var col = document.getElementById('sort-input').value;
-    var dir = document.getElementById('dir-input').value;
-    document.querySelectorAll('th.sortable').forEach(function(th) {
-        var ind = th.querySelector('.sort-indicator');
-        if (!ind) return;
-        if (th.dataset.col === col) {
-            ind.classList.add('active');
-            ind.innerHTML = dir === 'asc' ? '↑' : '↓';
-        } else {
-            ind.classList.remove('active');
-            ind.innerHTML = '';
-        }
-    });
-}
-function clearFilters() {
-    document.querySelector('select[name="triage"]').value = '';
-    document.getElementById('host-select').value = '';
-    document.getElementById('rule-select').value = '';
-    document.querySelector('input[name="q"]').value = '';
-    document.getElementById('sort-input').value = 'timestamp';
-    document.getElementById('dir-input').value = 'desc';
-    updateSortIndicators();
-    setShow(document.querySelector('.show-toggle-btn'), 'all');
-}
-</script>
+<form id="findings-form" class="filter-bar" action="/findings" method="get" autocomplete="off"
+    hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML" hx-sync="this:replace"
+    hx-trigger="submit, change, input delay:300ms from:#filter-q, niffler:refresh, niffler:reload from:body">
+    {% call m::scope_select(v.scope_options()) %}{% endcall %}
 
-<form id="findings-form" class="filter-bar" hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML" hx-trigger="submit" hx-include="#findings-form">
-    <select name="triage" class="filter-select" hx-get="/api/findings" hx-trigger="change" hx-target="#findings-tbody" hx-swap="innerHTML" hx-include="#findings-form">
-        <option value="">All Severities</option>
-        <option value="Black"{% if current_triage == "Black" %} selected{% endif %}>Black</option>
-        <option value="Red"{% if current_triage == "Red" %} selected{% endif %}>Red</option>
-        <option value="Yellow"{% if current_triage == "Yellow" %} selected{% endif %}>Yellow</option>
-        <option value="Green"{% if current_triage == "Green" %} selected{% endif %}>Green</option>
-    </select>
-
-    <select id="host-select" name="host" class="filter-select" hx-get="/api/findings" hx-trigger="change" hx-target="#findings-tbody" hx-swap="innerHTML" hx-include="#findings-form">
-        <option value="">All Hosts</option>
-        {% for h in hosts %}
-        <option value="{{ h }}"{% if current_host.as_str() == h.as_str() %} selected{% endif %}>{{ h }}</option>
+    <select name="triage" class="filter-select" aria-label="Severity">
+        <option value="">All severities</option>
+        {% for o in v.triage_options %}
+        <option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>
         {% endfor %}
     </select>
 
-    <select id="rule-select" name="rule" class="filter-select" hx-get="/api/findings" hx-trigger="change" hx-target="#findings-tbody" hx-swap="innerHTML" hx-include="#findings-form">
-        <option value="">All Rules</option>
-        {% for r in rules %}
-        <option value="{{ r }}"{% if current_rule.as_str() == r.as_str() %} selected{% endif %}>{{ r }}</option>
-        {% endfor %}
-    </select>
+    {% call m::facet_select("host-select", "host", "Host", "All hosts", v.hosts, false) %}{% endcall %}
+    {% call m::facet_select("rule-select", "rule", "Rule", "All rules", v.rules, false) %}{% endcall %}
 
-    <input name="q" type="search" class="filter-input"
-        placeholder="Search content, path, rule, or pattern…"
-        title="Full-text search across the file content snippet, file path, rule name, and matched pattern"
+    <input id="filter-q" name="q" type="search" class="filter-input"
+        placeholder="Search content, path, or rule…"
+        title="Full-text search across the file content snippet, file path, and rule name"
         aria-label="Search findings full-text"
-        value="{{ current_q }}"
-        hx-get="/api/findings" hx-trigger="input changed delay:300ms, search"
-        hx-target="#findings-tbody" hx-swap="innerHTML" hx-include="#findings-form">
+        value="{{ v.q_param() }}">
 
-    <input type="hidden" name="sort" id="sort-input" value="{{ current_sort }}">
-    <input type="hidden" name="dir" id="dir-input" value="{{ current_dir }}">
-    <input type="hidden" name="show" id="show-input" value="{{ current_show }}">
+    {% call m::findings_state(v, false) %}{% endcall %}
+    {% call m::export_links(v, false) %}{% endcall %}
 
-    <div class="show-toggle">
-        <button type="button" class="show-toggle-btn{% if current_show == "" || current_show == "all" %} active{% endif %}"
-            hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML"
-            hx-include="#findings-form" onclick="setShow(this, 'all')">All</button>
-        <button type="button" class="show-toggle-btn{% if current_show == "starred" %} active{% endif %}"
-            hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML"
-            hx-include="#findings-form" onclick="setShow(this, 'starred')">Starred</button>
-        <button type="button" class="show-toggle-btn{% if current_show == "unreviewed" %} active{% endif %}"
-            hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML"
-            hx-include="#findings-form" onclick="setShow(this, 'unreviewed')">Unreviewed</button>
-    </div>
-
-    <a href="/api/export/csv" class="export-btn"
-       onclick="event.preventDefault(); var p = new URLSearchParams(new FormData(document.getElementById('findings-form'))); window.location = '/api/export/csv?' + p.toString();">Export CSV</a>
-    <a href="/api/export/json" class="export-btn"
-       onclick="event.preventDefault(); var p = new URLSearchParams(new FormData(document.getElementById('findings-form'))); window.location = '/api/export/json?' + p.toString();">Export JSON</a>
-    <a href="/api/export/markdown" class="export-btn"
-       onclick="event.preventDefault(); var p = new URLSearchParams(new FormData(document.getElementById('findings-form'))); window.location = '/api/export/markdown?' + p.toString();">Export MD</a>
-    <button type="button" class="clear-btn" onclick="clearFilters()"
-        hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML"
-        hx-include="#findings-form">Clear</button>
+    <button type="button" class="clear-btn" data-action="clear-filters">Clear</button>
 </form>
+<p class="kbd-hint">Keys: j/k move · x select · e expand{% if !v.read_only %} · s star · u reviewed{% endif %}</p>
 
-<div id="bulk-bar" class="bulk-bar" style="display:none">
-    <span class="bulk-count"><span id="bulk-count-n">0</span> selected</span>
-    <button type="button" class="bulk-btn"
-        hx-post="/api/findings/bulk" hx-target="#findings-tbody" hx-swap="innerHTML"
-        hx-include="#findings-form, #bulk-ids" hx-vals='{"action":"review"}'>Mark reviewed</button>
-    <button type="button" class="bulk-btn"
-        hx-post="/api/findings/bulk" hx-target="#findings-tbody" hx-swap="innerHTML"
-        hx-include="#findings-form, #bulk-ids" hx-vals='{"action":"star"}'>Star</button>
-    <select id="bulk-triage-select" class="filter-select" aria-label="Set triage">
-        <option value="">Set triage…</option>
-        <option value="Black">Black</option>
-        <option value="Red">Red</option>
-        <option value="Yellow">Yellow</option>
-        <option value="Green">Green</option>
-    </select>
-    <button type="button" class="bulk-btn"
-        hx-post="/api/findings/bulk" hx-target="#findings-tbody" hx-swap="innerHTML"
-        hx-include="#findings-form, #bulk-ids"
-        hx-vals='js:{action: "triage", bulk_triage: document.getElementById("bulk-triage-select").value}'>Apply</button>
-    <span class="bulk-export">Export:
-        <button type="button" class="bulk-btn" onclick="exportSelected('csv')">CSV</button>
-        <button type="button" class="bulk-btn" onclick="exportSelected('json')">JSON</button>
-        <button type="button" class="bulk-btn" onclick="exportSelected('markdown')">MD</button>
-    </span>
-    <span class="bulk-hint">j/k move · x select · e expand · s star · u reviewed</span>
-</div>
-<input type="hidden" id="bulk-ids" name="ids" value="">
 <div class="table-scroll">
-<table class="data-table">
+<table class="data-table findings-table">
     <thead>
         <tr>
-            <th style="width:2rem"><input type="checkbox" id="select-all" onchange="onSelectAllChange(this)" title="Select all on this page" aria-label="Select all findings on this page"></th>
-            <th style="width:2rem"></th>
-            <th class="sortable" data-col="triage"
-                hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML"
-                hx-include="#findings-form" onclick="setSort('triage')">
-                Severity <span class="sort-indicator{% if current_sort == "triage" %} active{% endif %}">{% if current_sort == "triage" %}{% if current_dir == "asc" %}&uarr;{% else %}&darr;{% endif %}{% endif %}</span>
-            </th>
-            <th class="sortable" data-col="rule_name"
-                hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML"
-                hx-include="#findings-form" onclick="setSort('rule_name')">
-                Rule <span class="sort-indicator{% if current_sort == "rule_name" %} active{% endif %}">{% if current_sort == "rule_name" %}{% if current_dir == "asc" %}&uarr;{% else %}&darr;{% endif %}{% endif %}</span>
-            </th>
-            <th>Pattern</th>
-            <th class="sortable" data-col="host"
-                hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML"
-                hx-include="#findings-form" onclick="setSort('host')">
-                Host <span class="sort-indicator{% if current_sort == "host" %} active{% endif %}">{% if current_sort == "host" %}{% if current_dir == "asc" %}&uarr;{% else %}&darr;{% endif %}{% endif %}</span>
-            </th>
-            <th class="sortable" data-col="file_path"
-                hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML"
-                hx-include="#findings-form" onclick="setSort('file_path')">
-                Path <span class="sort-indicator{% if current_sort == "file_path" %} active{% endif %}">{% if current_sort == "file_path" %}{% if current_dir == "asc" %}&uarr;{% else %}&darr;{% endif %}{% endif %}</span>
-            </th>
-            <th>Context</th>
-            <th class="sortable" data-col="file_size"
-                hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML"
-                hx-include="#findings-form" onclick="setSort('file_size')">
-                Size <span class="sort-indicator{% if current_sort == "file_size" %} active{% endif %}">{% if current_sort == "file_size" %}{% if current_dir == "asc" %}&uarr;{% else %}&darr;{% endif %}{% endif %}</span>
-            </th>
-            <th class="sortable" data-col="timestamp"
-                hx-get="/api/findings" hx-target="#findings-tbody" hx-swap="innerHTML"
-                hx-include="#findings-form" onclick="setSort('timestamp')">
-                Date <span class="sort-indicator{% if current_sort == "timestamp" %} active{% endif %}">{% if current_sort == "timestamp" %}{% if current_dir == "asc" %}&uarr;{% else %}&darr;{% endif %}{% endif %}</span>
-            </th>
-            <th style="width:4rem">Actions</th>
+            <th class="col-select"><input type="checkbox" id="select-all" data-action="select-all" aria-label="Select all findings on this page"></th>
+            <th class="col-expand"><span class="sr-only">Details</span></th>
+            {% for h in v.sort_headers %}{% if h.sortable %}{% call m::sort_th(h) %}{% endcall %}{% else %}<th>{{ h.label }}</th>{% endif %}{% endfor %}
+            <th class="col-actions">Actions</th>
         </tr>
     </thead>
     <tbody id="findings-tbody">
@@ -183,5 +49,48 @@ function clearFilters() {
 </table>
 </div>
 
-<div id="findings-pagination" class="pagination">{% include "partials/_pagination.html" %}</div>
+<div id="bulk-bar" class="bulk-bar" hidden>
+    <span class="bulk-count"{% if !v.read_only %} aria-hidden="true"{% endif %}><span data-bulk-count>0</span> selected</span>
+    {% if !v.read_only %}
+    <fieldset id="bulk-actions" class="bulk-actions">
+        <legend class="sr-only">Bulk actions for <span id="bulk-count-n" data-bulk-count>0</span> selected findings</legend>
+        <button type="button" class="bulk-btn" hx-post="/api/findings/bulk" hx-swap="none"
+            hx-include="#bulk-ids" hx-vals='{"action":"review"}'
+            hx-sync="#bulk-actions:drop" hx-disabled-elt="#bulk-actions">Mark reviewed</button>
+        <button type="button" class="bulk-btn" hx-post="/api/findings/bulk" hx-swap="none"
+            hx-include="#bulk-ids" hx-vals='{"action":"unreview"}'
+            hx-sync="#bulk-actions:drop" hx-disabled-elt="#bulk-actions">Mark unreviewed</button>
+        <button type="button" class="bulk-btn" hx-post="/api/findings/bulk" hx-swap="none"
+            hx-include="#bulk-ids" hx-vals='{"action":"star"}'
+            hx-sync="#bulk-actions:drop" hx-disabled-elt="#bulk-actions">Star</button>
+        <button type="button" class="bulk-btn" hx-post="/api/findings/bulk" hx-swap="none"
+            hx-include="#bulk-ids" hx-vals='{"action":"unstar"}'
+            hx-sync="#bulk-actions:drop" hx-disabled-elt="#bulk-actions">Unstar</button>
+        <select id="bulk-triage-select" name="bulk_triage" class="filter-select" aria-label="Set severity" data-action="bulk-tier">
+            <option value="">Set severity…</option>
+            {% for o in v.triage_options %}
+            <option value="{{ o.value }}">{{ o.label }}</option>
+            {% endfor %}
+        </select>
+        <button type="button" class="bulk-btn" id="bulk-apply" disabled data-confirm-count
+            hx-post="/api/findings/bulk" hx-swap="none"
+            hx-include="#bulk-ids, #bulk-triage-select" hx-vals='{"action":"triage"}'
+            hx-confirm="Override severity?" hx-sync="#bulk-actions:drop" hx-disabled-elt="#bulk-actions">Apply</button>
+        <button type="button" class="bulk-btn" hx-post="/api/findings/bulk" hx-swap="none"
+            hx-include="#bulk-ids" hx-vals='{"action":"clear_triage"}'
+            hx-confirm="Restore classifier severity?" hx-sync="#bulk-actions:drop" hx-disabled-elt="#bulk-actions">Reset severity</button>
+    </fieldset>
+    {% endif %}
+    <form id="bulk-export" class="bulk-export" action="/api/export/csv" method="get">
+        <input type="hidden" id="bulk-ids" name="ids" value="">
+        Export:
+        <button type="submit" class="bulk-btn" formaction="/api/export/csv">CSV</button>
+        <button type="submit" class="bulk-btn" formaction="/api/export/json">JSON</button>
+        <button type="submit" class="bulk-btn" formaction="/api/export/jsonl">JSONL</button>
+        <button type="submit" class="bulk-btn" formaction="/api/export/tsv">TSV</button>
+        <button type="submit" class="bulk-btn" formaction="/api/export/markdown">MD</button>
+    </form>
+</div>
+
+<div id="findings-pagination" class="pagination">{% call m::pagination(v) %}{% endcall %}</div>
 {% endblock %}

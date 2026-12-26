@@ -10,22 +10,17 @@ patterns = [
 ]
 action = "Snaffle"
 triage = "Black"
-max_size = 1048576
 context_bytes = 200
 exclude_file_paths = [
-    # OS-package demo keys: m2crypto, pyca-cryptography, openssl test vectors,
-    # etc., ship real-looking PEM blobs inside /usr/share/doc/. Suppress all of
-    # them -- real production keys live in /etc/ssl/private/, ~/.ssh/, /root/,
-    # service configs, not under the documentation tree.
+    # Demo keys of OS packages (m2crypto, pyca-cryptography, openssl test vectors) are
+    # real-looking PEM blobs; production keys do not live in the documentation tree.
     '(?i)/usr/share/doc/',
-    # Python venv / system-site-packages test vendored PEM fixtures
+    # PEM test fixtures vendored in Python, Ruby and Go packages
     '(?i)/site-packages/[^/]+/tests?/',
-    # Ruby gem test vendored PEM fixtures
     '(?i)/gems/[^/]+/(?:test|spec)/',
-    # Go module test vendored PEM fixtures
     '(?i)/go/pkg/mod/[^/]+/testdata/',
 ]
-description = "Unencrypted private key material"
+description = "Private key material (PEM, OpenSSH, PGP, PuTTY)"
 
 [[rules]]
 name = "CryptoEncryptedKeys"
@@ -35,7 +30,6 @@ match_type = "Regex"
 patterns = ['-----BEGIN ENCRYPTED PRIVATE KEY-----']
 action = "Snaffle"
 triage = "Red"
-max_size = 1048576
 context_bytes = 200
 description = "Encrypted private key -- still valuable if passphrase is weak"
 
@@ -46,7 +40,18 @@ match_location = "FileContentAsString"
 match_type = "Regex"
 patterns = ['-----BEGIN CERTIFICATE-----']
 action = "Snaffle"
-triage = "Yellow"
-max_size = 1048576
+triage = "Green"
+relay_only = true
 context_bytes = 200
-description = "X.509 certificate -- public, informational only"
+description = "X.509 certificate -- public, informational only; runs on certificate and key file names"
+
+[[rules]]
+name = "AnsibleVaultBlobs"
+scope = "ContentsEnumeration"
+match_location = "FileContentAsString"
+match_type = "Regex"
+patterns = ['\$ANSIBLE_VAULT;\d\.\d;AES256']
+action = "Snaffle"
+triage = "Yellow"
+context_bytes = 200
+description = "Ansible Vault encrypted blob -- crackable offline if the vault password is weak"

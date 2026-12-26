@@ -1,0 +1,43 @@
+name: Upstream watch
+
+# libnfs is built from a pinned tarball plus patches, so Dependabot never sees it. One issue per
+# upstream change: a new head is commented on the open issue only if it is not mentioned yet.
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  libnfs:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: watch
+        run: ci/libnfs-watch.sh > watch.md
+      - if: steps.watch.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ steps.watch.outputs.head }}
+        run: |
+          gh label create upstream-libnfs --repo "$REPO" --color B60205 --force
+          n=$(gh issue list --repo "$REPO" --label upstream-libnfs --state open --json number -q '.[0].number // empty')
+          if [ -z "$n" ]; then
+            gh issue create --repo "$REPO" --label upstream-libnfs \
+              --title "libnfs changed upstream since the pin" --body-file watch.md
+            exit 0
+          fi
+          seen=$(gh issue view "$n" --repo "$REPO" --json body,comments -q '[.body, .comments[].body] | join("\n")')
+          case "$seen" in *"$HEAD_SHA"*) ;; *) gh issue comment "$n" --repo "$REPO" --body-file watch.md ;; esac

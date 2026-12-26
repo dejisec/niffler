@@ -3,7 +3,7 @@ name = "SshPrivateKeys"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Exact"
-patterns = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+patterns = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_ecdsa_sk", "id_ed25519_sk"]
 action = "Snaffle"
 triage = "Black"
 description = "SSH private key files"
@@ -45,37 +45,17 @@ match_location = "FilePath"
 match_type = "Glob"
 patterns = [
     "**/.aws/credentials",
-    "**/.aws/config",
-    "**/.gcp/*.json",
     "**/.azure/accessTokens.json",
-    "**/.azure/azureProfile.json",
+    "**/.azure/msal_token_cache.json",
+    "**/.azure/msal_token_cache.bin",
+    "**/.config/gcloud/application_default_credentials.json",
+    "**/.config/gcloud/legacy_credentials/**",
+    "**/.config/gcloud/credentials.db",
+    "**/.config/gcloud/access_tokens.db",
 ]
 action = "Snaffle"
 triage = "Black"
-description = "Cloud provider credential files at well-known paths"
-
-[[rules]]
-name = "KubernetesConfigs"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "Exact"
-patterns = ["kubeconfig"]
-action = "Snaffle"
-triage = "Black"
-description = "Kubernetes cluster configuration with embedded credentials"
-
-[[rules]]
-name = "KubernetesAdminConf"
-scope = "FileEnumeration"
-match_location = "FilePath"
-match_type = "Glob"
-patterns = [
-    "**/kubernetes/admin.conf",
-    "**/.kube/admin.conf",
-]
-action = "Snaffle"
-triage = "Black"
-description = "Kubernetes admin.conf at well-known k8s paths"
+description = "Cloud provider credential and token files at well-known paths (AWS, Azure CLI, gcloud)"
 
 [[rules]]
 name = "DiskImageExtensions"
@@ -92,17 +72,17 @@ name = "DatabaseFileExtensions"
 scope = "FileEnumeration"
 match_location = "FileExtension"
 match_type = "Exact"
-patterns = ["mdf", "ldf", "sqlite", "sqlite3"]
+patterns = ["mdf", "ldf"]
 action = "Snaffle"
 triage = "Black"
-description = "Database files that may contain stored credentials or sensitive data"
+description = "SQL Server database and log files -- whole databases, often with credential tables"
 
 [[rules]]
 name = "LuksKeyFiles"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Regex"
-patterns = ['(?i)luks.*key', '\.keyfile$']
+patterns = ['(?i)^luks[_.-]?key(?:file)?(?:\.\w+)?$', '(?i)^crypto_keyfile\.bin$', '(?i)\.keyfile$']
 action = "Snaffle"
 triage = "Black"
 description = "LUKS disk encryption key files"
@@ -122,7 +102,7 @@ name = "PasswordManagerExtensions"
 scope = "FileEnumeration"
 match_location = "FileExtension"
 match_type = "Exact"
-patterns = ["psafe3", "kwallet"]
+patterns = ["psafe3", "kwl"]
 action = "Snaffle"
 triage = "Black"
 description = "Password Safe and KWallet database files"
@@ -142,10 +122,10 @@ name = "WindowsHashFiles"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Regex"
-patterns = ['(?i)^(NTDS\.DIT|SAM|SYSTEM|SECURITY)$']
+patterns = ['(?i)^ntds\.dit$']
 action = "Snaffle"
 triage = "Black"
-description = "Windows credential stores -- NTDS.DIT, SAM, SYSTEM, SECURITY hives"
+description = "Active Directory database"
 
 [[rules]]
 name = "MemoryDumpsBlack"
@@ -181,16 +161,6 @@ triage = "Black"
 description = "Docker registry authentication config with embedded tokens"
 
 [[rules]]
-name = "PgpGpgExtensions"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["pgp", "gpg", "asc"]
-action = "Relay"
-relay_targets = ["CryptoPrivateKeys"]
-description = "PGP/GPG files -- relay to content scan for private key detection"
-
-[[rules]]
 name = "JavaKeyStoreExtensions"
 scope = "FileEnumeration"
 match_location = "FileExtension"
@@ -219,3 +189,23 @@ patterns = [".consul-token"]
 action = "Snaffle"
 triage = "Black"
 description = "HashiCorp Consul token files"
+
+[[rules]]
+name = "GnupgPrivateKeyrings"
+scope = "FileEnumeration"
+match_location = "FilePath"
+match_type = "Glob"
+patterns = ["**/.gnupg/secring.gpg", "**/.gnupg/private-keys-v1.d/*.key"]
+action = "Snaffle"
+triage = "Black"
+description = "GnuPG private keyrings"
+
+[[rules]]
+name = "KerberosKeytab"
+scope = "FileEnumeration"
+match_location = "FileExtension"
+match_type = "Exact"
+patterns = ["keytab"]
+action = "Snaffle"
+triage = "Black"
+description = "Kerberos keytab files -- long-term principal keys usable for service impersonation"

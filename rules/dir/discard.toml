@@ -1,36 +1,46 @@
+# Directory rules see absolute server paths: `^/` rules are anchored at the server root, the
+# others match a component anywhere. Credential homes (.git, .m2, .gradle, .cargo, .local,
+# vendor, /tmp, ...) are walked; only their bulky children are pruned.
+
 [[rules]]
 name = "DiscardBoringDirs"
 scope = "DirectoryEnumeration"
 match_location = "FileName"
 match_type = "Exact"
 patterns = [
-    "node_modules", "__pycache__", ".cache", "vendor", "site-packages",
-    ".git", ".svn", ".hg", ".tox", ".mypy_cache", ".pytest_cache",
-    "dist", "build", ".eggs", "__MACOSX", ".snapshot", ".snapshots",
-    ".terraform", ".cargo", ".rustup", ".npm", ".yarn",
-    ".venv", "venv", "bower_components", ".gradle", ".m2",
-    ".next", ".nuxt",
-    ".local", ".thumbnails",
-    "__snapshots__", ".angular", ".nx", ".turbo",
-    "lost+found",
-
-    # Python packaging
-    "dist-packages",
-
-    # Language package manager caches
-    ".bundle", ".rubygems",
-    ".go-build", ".gopath",
-    ".composer",
-    ".cpan", ".cpanm",
-    ".cabal", ".stack",
-    ".pub-cache", ".elm", ".mix",
-
-    # Build/test output
+    "node_modules", "__pycache__", ".cache", "site-packages", "dist-packages",
+    ".svn", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".eslint_cache",
+    ".eggs", "__MACOSX", ".snapshot", ".snapshots", "__snapshots__",
+    ".rustup", ".npm", ".yarn", ".venv", "venv", "bower_components",
+    ".next", ".nuxt", ".angular", ".nx", ".turbo", ".thumbnails", "lost+found",
+    ".rubygems", ".go-build", ".gopath", ".cpan", ".cpanm", ".cabal", ".stack",
+    ".elm", ".mix",
     "coverage", "htmlcov", ".coverage",
-    ".ruff_cache", ".eslint_cache",
 ]
 action = "Discard"
-description = "Prune directories that contain dependency, build, or filesystem recovery artifacts"
+description = "Prune dependency caches, virtualenvs, build-tool caches, test output and filesystem recovery directories"
+
+[[rules]]
+name = "DiscardToolCacheChildren"
+scope = "DirectoryEnumeration"
+match_location = "FilePath"
+match_type = "Regex"
+patterns = [
+    '(?:^|/)\.m2/repository(?:/|$)',
+    '(?:^|/)\.gradle/(?:caches|wrapper|daemon|native|jdks)(?:/|$)',
+    '(?:^|/)\.cargo/(?:registry|git)(?:/|$)',
+    '(?:^|/)\.git/(?:modules/(?:[^/]+/)+)?(?:objects|lfs|refs|logs|hooks)(?:/|$)',
+    '(?:^|/)\.hg/store(?:/|$)',
+    '(?:^|/)\.composer/(?:cache|vendor)(?:/|$)',
+    '(?:^|/)\.terraform/(?:providers|modules)(?:/|$)',
+    '(?:^|/)\.pub-cache/(?:hosted|git)(?:/|$)',
+    '(?:^|/)\.local/(?:lib|state|share/(?:Trash|containers|virtualenvs|flatpak|Steam|fonts|icons|gnome-shell))(?:/|$)',
+    '(?:^|/)vendor/(?:bundle|cache|github\.com|golang\.org|gopkg\.in|google\.golang\.org|k8s\.io|go\.uber\.org)(?:/|$)',
+    '(?:^|/)vendor/[^/]+/[^/]+/(?:tests?|spec|fixtures|docs?|examples?)(?:/|$)',
+    '(?:^|/)\.bundle/cache(?:/|$)',
+]
+action = "Discard"
+description = "Prune the bulky or fixture-only children of tool homes (package caches, VCS object stores, vendored test trees); their config and credential files stay reachable"
 
 [[rules]]
 name = "DiscardOracleVendorDirs"
@@ -47,89 +57,37 @@ patterns = [
     "deinstall",
 ]
 action = "Discard"
-description = "Prune Oracle product vendor directories — patches, tools, examples, logs"
+description = "Prune Oracle product vendor directories -- patches, tools, examples, logs"
 
 [[rules]]
-name = "DiscardLinuxSystemPaths"
+name = "DiscardLinuxSystemRoots"
 scope = "DirectoryEnumeration"
 match_location = "FilePath"
-match_type = "StartsWith"
+match_type = "Regex"
 patterns = [
-    # Virtual filesystems (no real files)
-    "/proc", "/sys", "/dev", "/run", "/selinux",
-
-    # Temp directories (extreme noise, negligible credential value on NFS)
-    "/tmp", "/var/tmp",
-
-    # System binaries (ELF executables, no text secrets)
-    "/bin", "/sbin",
-    "/usr/bin", "/usr/sbin", "/usr/libexec",
-    "/usr/local/bin", "/usr/local/sbin",
-
-    # Boot and kernel (binary images, initrd, grub modules)
-    "/boot", "/usr/src",
-    "/lib/modules", "/lib/firmware",
-    "/usr/lib/modules", "/usr/lib/firmware",
-
-    # C/C++ headers (no credentials)
-    "/usr/include", "/usr/local/include",
-
-    # System documentation
-    "/usr/share/doc", "/usr/share/man", "/usr/share/info",
-    "/usr/share/help", "/usr/share/gtk-doc", "/usr/share/licenses",
-
-    # Locale, timezone, internationalization
-    "/usr/share/locale", "/usr/share/zoneinfo", "/usr/share/i18n",
-    "/usr/lib/locale",
-
-    # Fonts, icons, themes, UI assets
-    "/usr/share/fonts", "/usr/share/icons", "/usr/share/themes",
-    "/usr/share/pixmaps", "/usr/share/sounds",
-    "/usr/share/wallpapers", "/usr/share/backgrounds", "/usr/share/color",
-
-    # Desktop environment data
-    "/usr/share/mime", "/usr/share/applications",
-    "/usr/share/glib-2.0", "/usr/share/dbus-1", "/usr/share/X11",
-
-    # Terminal definitions
-    "/usr/share/terminfo",
-
-    # Language runtime system libraries (not user code)
-    "/usr/lib/python", "/usr/share/perl", "/usr/share/perl5",
-    "/usr/share/java", "/usr/share/ruby",
-    "/usr/lib/gcc", "/usr/lib/debug", "/usr/lib/ldscripts",
-    "/usr/local/go",
-    "/usr/local/lib/python", "/usr/local/lib/ruby",
-    "/usr/local/lib/node_modules", "/usr/local/lib/perl",
-    "/usr/lib/jvm", "/usr/lib/ruby",
-    "/var/lib/gems",
-
-    # Package manager caches (additional)
-    "/var/cache/pip", "/var/cache/apk",
-    "/lib/apk/db",
-
-    # Editor/typesetting runtimes
-    "/usr/share/texmf", "/usr/share/texlive",
-    "/usr/share/vim", "/usr/share/emacs", "/usr/share/nano",
-    "/usr/share/gitweb",
-
-    # Public certificate store (no private keys — those are in /etc/ssl/private/)
-    "/etc/ssl/certs",
-
-    # Snap/Flatpak runtimes
-    "/snap", "/var/lib/snapd", "/var/lib/flatpak",
-
-    # Package manager caches and databases
-    "/var/cache/apt", "/var/cache/yum", "/var/cache/dnf", "/var/cache/pacman",
-    "/var/cache/fontconfig", "/var/cache/man", "/var/cache/ldconfig", "/var/cache/debconf",
-    "/var/lib/dpkg", "/var/lib/apt", "/var/lib/rpm", "/var/lib/pacman",
-
-    # System state (binary databases, no credentials)
-    "/var/lib/systemd", "/var/lib/dbus", "/var/lib/polkit-1",
-    "/var/lib/mlocate", "/var/lib/plocate",
+    '^/(?:proc|sys|dev|run|selinux|bin|sbin|boot|snap)(?:/|$)',
+    '^/usr/(?:bin|sbin|libexec|src|include|lib/(?:debug|gcc|ldscripts|ruby|modules|firmware))(?:/|$)',
+    '^/usr/(?:local/)?lib/python[0-9.]*(?:/|$)',
+    '^/usr/local/(?:bin|sbin|include|go|lib/ruby)(?:/|$)',
+    '^/lib(?:64)?/(?:modules|firmware|apk/db)(?:/|$)',
+    '^/var/lib/(?:snapd|flatpak|gems)(?:/|$)',
+    '^/var/cache/(?:pip|apk)(?:/|$)',
+    '^/tmp/(?:systemd-private-[^/]+|\.X11-unix|\.ICE-unix|\.font-unix|\.XIM-unix|\.Test-unix)(?:/|$)',
+    '^/var/tmp/systemd-private-[^/]+(?:/|$)',
 ]
 action = "Discard"
-description = "Prune Linux system paths that contain binaries, documentation, locale data, package caches, and other non-credential content"
+description = "Prune the host's virtual filesystems, binaries, kernel, headers and runtime trees, anchored at the server root; /tmp and /var/tmp are walked except for systemd-private and X11 socket directories"
+
+[[rules]]
+name = "DiscardContainerRootfsSystemDirs"
+scope = "DirectoryEnumeration"
+match_location = "FilePath"
+match_type = "Regex"
+patterns = [
+    '(?:^|/)(?:docker/overlay2/[^/]+/diff|containerd/io\.containerd\.snapshotter\.v1\.overlayfs/snapshots/[^/]+/fs|(?:lxc|lxd/containers|incus/containers|machines)/[^/]+/rootfs)/(?:proc|sys|dev|run|boot|s?bin|lib(?:32|64|x32)?|usr/(?:s?bin|libexec|lib(?:32|64)?|include|share|src)|usr/local/(?:s?bin|include|share|lib))(?:/|$)',
+]
+action = "Discard"
+description = "Prune the system directories of container image layers and container root filesystems; their etc, root, home, opt, srv, app and var trees are scanned for baked-in secrets"
 
 [[rules]]
 name = "DiscardLinuxSystemPathsNested"
@@ -144,14 +102,15 @@ patterns = [
     '(?:^|/)usr/share/help(?:/|$)',
     '(?:^|/)usr/share/gtk-doc(?:/|$)',
     '(?:^|/)usr/share/licenses(?:/|$)',
+    '(?:^|/)man/(?:man|cat)[1-9n]\w*(?:/|$)',
 
-    # Locale, timezone, internationalization
+    # Locale, timezone
     '(?:^|/)usr/share/locale(?:/|$)',
     '(?:^|/)usr/share/zoneinfo(?:/|$)',
     '(?:^|/)usr/share/i18n(?:/|$)',
     '(?:^|/)usr/lib/locale(?:/|$)',
 
-    # Fonts, icons, themes, UI assets
+    # UI assets
     '(?:^|/)usr/share/fonts(?:/|$)',
     '(?:^|/)usr/share/icons(?:/|$)',
     '(?:^|/)usr/share/themes(?:/|$)',
@@ -159,6 +118,7 @@ patterns = [
     '(?:^|/)usr/share/sounds(?:/|$)',
     '(?:^|/)usr/share/wallpapers(?:/|$)',
     '(?:^|/)usr/share/backgrounds(?:/|$)',
+    '(?:^|/)usr/share/color(?:/|$)',
 
     # Desktop environment data
     '(?:^|/)usr/share/mime(?:/|$)',
@@ -167,10 +127,9 @@ patterns = [
     '(?:^|/)usr/share/dbus-1(?:/|$)',
     '(?:^|/)usr/share/X11(?:/|$)',
 
-    # Terminal definitions
     '(?:^|/)usr/share/terminfo(?:/|$)',
 
-    # Language runtime system libraries (nested variants)
+    # Language runtime system libraries
     '(?:^|/)usr/share/perl(?:/|$)',
     '(?:^|/)usr/share/perl5(?:/|$)',
     '(?:^|/)usr/share/java(?:/|$)',
@@ -184,7 +143,7 @@ patterns = [
     '(?:^|/)usr/share/nano(?:/|$)',
     '(?:^|/)usr/share/gitweb(?:/|$)',
 
-    # Package manager state (nested variants)
+    # Package manager state
     '(?:^|/)var/cache/apt(?:/|$)',
     '(?:^|/)var/cache/yum(?:/|$)',
     '(?:^|/)var/cache/dnf(?:/|$)',
@@ -205,11 +164,11 @@ patterns = [
     '(?:^|/)var/lib/mlocate(?:/|$)',
     '(?:^|/)var/lib/plocate(?:/|$)',
 
-    # Public certificate store (no private keys)
+    # Public certificate store (private keys live in /etc/ssl/private)
     '(?:^|/)etc/ssl/certs(?:/|$)',
 ]
 action = "Discard"
-description = "Linux system paths matched anywhere in the file path (covers backup-tree and nested prefixes)"
+description = "Linux system data directories matched anywhere in the path, so backup trees and container layers are pruned like the host"
 
 [[rules]]
 name = "DiscardOracleVendorDirsNested"
@@ -217,9 +176,6 @@ scope = "DirectoryEnumeration"
 match_location = "FilePath"
 match_type = "Regex"
 patterns = [
-    # Oracle-bundled Perl man pages
-    '(?:^|/)perl/man/man[1-9](?:/|$)',
-
     # Oracle RDBMS catalog SQL
     '(?:^|/)rdbms/admin(?:/|$)',
 
@@ -237,17 +193,13 @@ patterns = [
     # Oracle Autonomous Health Framework
     '(?:^|/)oracle\.ahf(?:/|$)',
 
-    # Oracle patch/install infrastructure (nested variants)
-    '(?:^|/)OPatch(?:/|$)',
+    # Oracle patch backups
     '(?:^|/)software_install/patches(?:/|$)',
     '(?:^|/)PatchBKP(?:/|$)',
     '(?:^|/)Patch_Bkp(?:/|$)',
-    '(?:^|/)sqlpatch(?:/|$)',
-    '(?:^|/)cfgtoollogs(?:/|$)',
-    '(?:^|/)AdapterExamples(?:/|$)',
 ]
 action = "Discard"
-description = "Oracle vendor directories matched anywhere in the file path (nested under any prefix)"
+description = "Oracle vendor directories matched anywhere in the path (nested under any prefix)"
 
 [[rules]]
 name = "DiscardLanguageRuntimePaths"
@@ -255,31 +207,19 @@ scope = "DirectoryEnumeration"
 match_location = "FilePath"
 match_type = "Regex"
 patterns = [
-    # Python stdlib and site-packages (any install prefix)
-    '(?:^|/)lib/python\d+\.\d+(/|$)',
-    # Ruby runtime
-    '(?:^|/)lib/ruby/\d+',
-    # Perl modules
-    '(?:^|/)lib/perl\d*/',
-    # Java JVM / JRE / JDK
-    '(?:^|/)lib/jvm/',
-    '(?:^|/)jre/lib/',
-    '(?:^|/)jdk[^/]*/lib/',
-    # Node.js system libraries
-    '(?:^|/)lib/nodejs/',
-    '(?:^|/)lib/node_modules/',
-    # Go module cache
-    '(?:^|/)go/pkg/',
-    # PHP runtime
-    '(?:^|/)lib/php\d*/',
-    '(?:^|/)share/php',
-    # R statistical language
-    '(?:^|/)lib/R/',
-    # Erlang/OTP
-    '(?:^|/)lib/erlang/',
-    # Oracle-style Perl installations (non-standard prefix)
-    '(?:^|/)perl/lib/(?:site_perl|5\.\d)',
-    '(?:^|/)perl/lib/\d+\.\d+',
+    '(?:^|/)lib/python\d+\.\d+(?:/|$)',
+    '(?:^|/)lib/ruby/\d[^/]*(?:/|$)',
+    '(?:^|/)lib/perl\d*(?:/|$)',
+    '(?:^|/)lib/jvm(?:/|$)',
+    '(?:^|/)jre/lib(?:/|$)',
+    '(?:^|/)jdk[^/]*/lib(?:/|$)',
+    '(?:^|/)lib/nodejs(?:/|$)',
+    '(?:^|/)go/pkg(?:/|$)',
+    '(?:^|/)lib/php\d*(?:/|$)',
+    '(?:^|/)share/php\d*(?:/|$)',
+    '(?:^|/)lib/R(?:/|$)',
+    '(?:^|/)lib/erlang(?:/|$)',
+    '(?:^|/)perl/lib/(?:site_perl|\d+\.\d+[^/]*)(?:/|$)',
 ]
 action = "Discard"
 description = "Prune language runtime and standard library directories regardless of installation prefix"
@@ -291,21 +231,21 @@ match_location = "FileName"
 match_type = "EndsWith"
 patterns = [".egg-info", ".dist-info"]
 action = "Discard"
-description = "Prune Python package metadata directories — pure metadata, no secrets"
+description = "Prune Python package metadata directories -- pure metadata, no secrets"
 
 [[rules]]
 name = "DiscardContainerRuntimePaths"
 scope = "DirectoryEnumeration"
 match_location = "FilePath"
-match_type = "StartsWith"
+match_type = "Regex"
 patterns = [
-    "/var/lib/docker/overlay2",
-    "/var/lib/docker/image",
-    "/var/lib/docker/buildkit",
-    "/var/lib/containerd/io.containerd",
+    '(?:^|/)docker/overlay2/[^/]+/(?:merged|work)(?:/|$)',
+    '(?:^|/)docker/(?:image|buildkit|tmp)(?:/|$)',
+    '(?:^|/)containerd/io\.containerd\.content\.v1\.content(?:/|$)',
+    '(?:^|/)containerd/io\.containerd\.snapshotter\.v1\.overlayfs/snapshots/[^/]+/work(?:/|$)',
 ]
 action = "Discard"
-description = "Prune container runtime layer storage — binary overlays, no scannable content"
+description = "Prune container runtime scratch and blob storage (merged overlay views duplicate diff layers; content blobs are compressed). Layer diff directories are scanned, minus their system directories (DiscardContainerRootfsSystemDirs)."
 
 [[rules]]
 name = "DiscardPythonDemoDirs"
@@ -313,10 +253,8 @@ scope = "DirectoryEnumeration"
 match_location = "FilePath"
 match_type = "Regex"
 patterns = [
-    # m2crypto, Zope, medusa demo directories shipped inside OS package docs.
-    # Canonical locations: /usr/share/doc/m2crypto-*/demo/{rsa,ec,smime,ssl},
-    # but the `demo/<subdir>` shape is stable across install prefixes and
-    # backup trees.
+    # Usually under /usr/share/doc/m2crypto-*/, but the `demo/<subdir>` shape is stable across
+    # install prefixes and backup trees.
     '(?:^|/)demo/(?:rsa|ec|smime|https\.howto|medusa\d*|Zope\w*|ssl)(?:/|$)',
 ]
 action = "Discard"
@@ -328,7 +266,6 @@ scope = "DirectoryEnumeration"
 match_location = "FilePath"
 match_type = "Regex"
 patterns = [
-    # Oracle install library/makefile trees -- env_*.mk, sysliblist, link scripts
     '(?:^|/)rdbms/lib(?:/|$)',
     '(?:^|/)network/lib(?:/|$)',
     '(?:^|/)precomp/lib(?:/|$)',

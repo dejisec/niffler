@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Sign-in required — Niffler</title>
+    {% include "partials/icon.html" %}
+    <script src="{{ theme_js }}"></script>
+    <link rel="stylesheet" href="{{ css }}">
+</head>
+<body class="auth-page">
+    <main class="auth-card">
+        <h1 class="page-title">Sign-in required</h1>
+        <p>This dashboard needs the access token that <code>niffler serve</code> printed when it started. Open the full URL it printed (it ends in <code>?token=&hellip;</code>).</p>
+        <p>A restarted server has a new token, so its old URL no longer works.</p>
+    </main>
+</body>
+</html>

@@ -1,0 +1,34 @@
+# An NFSv4-only server at lab .11. Its NFSv4 root is a data directory (kernel fsid=0,
+# ganesha Pseudo = /) holding /.env, docs/ and child/, a mount with its own fsid. Neither
+# kind registers MOUNT, so discovery can only walk the pseudo-root.
+
+x-v4only: &v4only
+  privileged: true
+  volumes: ["srv-v4only:/srv", "./server/v4only:/lab-v4only:ro"]
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/2049 && test -e /run/lab-ready"]
+    interval: 2s
+    timeout: 5s
+    retries: 90
+  networks:
+    lab:
+      ipv4_address: ${LAB_NET:-172.29.53}.11
+
+services:
+  nfs-v4only-kernel:
+    <<: *v4only
+    profiles: [kernel]
+    build: { context: server, dockerfile: kernel.Dockerfile }
+    image: niffler-lab/nfs-kernel:dev
+    entrypoint: ["bash", "/lab-v4only/entrypoint.sh", "kernel"]
+  nfs-v4only-ganesha:
+    <<: *v4only
+    profiles: [ganesha]
+    build: { context: server, dockerfile: ganesha.Dockerfile }
+    image: niffler-lab/nfs-ganesha:dev
+    entrypoint: ["bash", "/lab-v4only/entrypoint.sh", "ganesha"]
+  runner:
+    environment: { NFS_TEST_V4ONLY_HOST: "${LAB_NET:-172.29.53}.11" }
+
+volumes:
+  srv-v4only:

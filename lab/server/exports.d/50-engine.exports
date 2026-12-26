@@ -1,0 +1,2 @@
+/srv/nfs/engine           *(ro,insecure,root_squash,no_subtree_check,sync)
+/srv/nfs/engine/nested    *(ro,insecure,root_squash,no_subtree_check,sync)

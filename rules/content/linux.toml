@@ -4,42 +4,50 @@ scope = "ContentsEnumeration"
 match_location = "FileContentAsString"
 match_type = "Regex"
 patterns = [
-    # Full /etc/shadow line format (most reliable)
-    '^[^:\s]+:\$[1-9y]\$[A-Za-z0-9./$=]{16,}:\d+:',
-
-    # Standalone crypt(3) hash: $id$[rounds=N$]salt$hash
-    # Salt = [A-Za-z0-9./] 4-16 chars; hash = [A-Za-z0-9./] min 16 chars
-    '\$[1-9y]\$(?:rounds=\d+\$)?[A-Za-z0-9./]{4,16}\$[A-Za-z0-9./]{16,}',
-
-    # bcrypt hash: $2a$, $2b$, $2x$, $2y$ with 2-digit cost and 53-char hash
+    # shadow line: md5/sha/yescrypt/gost-yescrypt/scrypt/bcrypt ids
+    '(?m)^[^:\s]+:(?P<secret>\$(?:[1-9]|y|gy|7|2[abxy])\$[^:\s]{20,}):\d*:',
+    # yescrypt
+    '\$y\$[./0-9A-Za-z]+\$[./0-9A-Za-z]+\$[./0-9A-Za-z]{43}',
+    # md5/sha256/sha512-crypt
+    '\$[156]\$(?:rounds=\d+\$)?[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{22,86}',
     '\$2[abxy]\$\d{2}\$[A-Za-z0-9./]{53}',
-
-    # Sudoers NOPASSWD directive
-    '(?i)\bNOPASSWD\s*:',
-    '(?i)\bALL\s*=\s*\(ALL(?::ALL)?\)',
+    '\$argon2(?:id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/]{11,}\$[A-Za-z0-9+/]{16,}',
 ]
 action = "Snaffle"
 triage = "Red"
 skip_comments = true
 exclude_file_paths = [
-    '(?i)\.(trc|trm|pod|[1-9])$',
+    '(?i)\.(?:trc|trm|pod)$',
     '(?i)/perl/man/',
     '(?i)/usr/share/doc/',
     '(?i)/diag/rdbms/.*/trace/',
 ]
-max_size = 1048576
 context_bytes = 200
-description = "Linux secrets -- shadow hashes, sudoers directives"
+description = "Password hashes -- shadow lines, yescrypt, sha/md5-crypt, bcrypt, argon2"
+
+[[rules]]
+name = "SudoersPrivesc"
+scope = "ContentsEnumeration"
+match_location = "FileContentAsString"
+match_type = "Regex"
+patterns = ['(?im)^[ \t]*[%+]?[\w.-]+[ \t]+[^\n=]+=[^\n]*\bNOPASSWD[ \t]*:']
+action = "Snaffle"
+triage = "Yellow"
+skip_comments = true
+context_bytes = 200
+description = "Sudoers NOPASSWD grant -- privilege escalation, not a credential"
 
 [[rules]]
 name = "LinuxMisconfigurations"
 scope = "ContentsEnumeration"
 match_location = "FileContentAsString"
 match_type = "Regex"
-patterns = ['(?i)StrictHostKeyChecking\s+(no|accept-new)']
+patterns = [
+    '(?i)(?:\b|-o)StrictHostKeyChecking[ \t]*(?:=[ \t]*|[ \t]+)["\x27]?(?:no|off)\b',
+    '(?i)(?:\b|-o)UserKnownHostsFile[ \t]*(?:=[ \t]*|[ \t]+)["\x27]?/dev/null\b',
+]
 action = "Snaffle"
 triage = "Yellow"
 skip_comments = true
-max_size = 1048576
 context_bytes = 200
-description = "Insecure SSH configuration -- misconfiguration, not credential"
+description = "Insecure SSH configuration (host key checking disabled) -- misconfiguration, not credential"

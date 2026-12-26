@@ -1,590 +1,429 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::Metadata;
+use std::io;
+use std::num::NonZeroU64;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
 
-use crate::classifier::RuleEngine;
-use crate::nfs::{NfsAttrs, NfsFh, NfsVersion};
-use crate::pipeline::{FileMsg, FileReader, PipelineStats};
+use crate::classifier::{DirSubject, RuleHit, RuleSet};
+use crate::core::{
+    ExportWalkReport, FileRef, FileStat, ServerPath, WalkCounts, WalkFailure, WalkStatus,
+};
+use crate::nfs::NfsAttrs;
+use crate::output::{SendError, SinkTx};
+use crate::pipeline::{Counter, ExportCtx, ExportId, FileHandle, FileJob, PipelineStats};
+use crate::scanner::finding;
 
-use super::error::WalkerError;
+use super::error::WalkError;
+use super::report::{Budget, WalkSummary};
 
-fn should_discard_entry(rules: &RuleEngine, entry: &walkdir::DirEntry) -> bool {
-    if !entry.file_type().is_dir() {
-        return false;
-    }
-    let name = entry.file_name().to_string_lossy();
-    let path = entry.path().to_string_lossy();
-    rules.should_discard_dir(&name, &path)
+/// A `-i` path as `prepare()` resolved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalRoot {
+    /// Canonical, so entry paths below it are canonical too.
+    pub path: PathBuf,
+    pub is_file: bool,
+    pub dev_ino: (u64, u64),
 }
 
-/// Thin wrapper that lets us send `&RuleEngine` and `&PipelineStats` references
-/// into `spawn_blocking`.
-///
-/// # Safety
-/// Both `RuleEngine` and `PipelineStats` are `Sync` (the former is read-only after
-/// compilation; the latter uses only atomic counters). The caller MUST `.await` the
-/// `spawn_blocking` handle before the references expire, which `walk_local_paths` does.
-struct BlockingCtx {
-    rules: *const RuleEngine,
-    stats: *const PipelineStats,
-}
-
-// SAFETY: RuleEngine and PipelineStats are both Sync. The pointers are only
-// dereferenced inside the spawn_blocking closure, which is awaited in the same
-// scope that holds the references alive.
-unsafe impl Send for BlockingCtx {}
-
-impl BlockingCtx {
-    fn rules(&self) -> &RuleEngine {
-        // SAFETY: pointer is valid for the lifetime of spawn_blocking (see above).
-        unsafe { &*self.rules }
+impl LocalRoot {
+    /// Blocking.
+    pub(crate) fn resolve(path: &Path) -> io::Result<Self> {
+        let path = std::fs::canonicalize(path)?;
+        let meta = std::fs::metadata(&path)?;
+        Ok(Self {
+            is_file: meta.is_file(),
+            dev_ino: (meta.dev(), meta.ino()),
+            path,
+        })
     }
 
-    fn stats(&self) -> &PipelineStats {
-        // SAFETY: pointer is valid for the lifetime of spawn_blocking (see above).
-        unsafe { &*self.stats }
+    /// The root, or a file root's parent.
+    #[must_use]
+    pub(crate) fn export(&self) -> ServerPath {
+        let dir = match self.path.parent() {
+            Some(parent) if self.is_file => parent,
+            _ => &self.path,
+        };
+        server_path(dir)
     }
 }
 
-pub(crate) async fn walk_local_paths(
-    paths: Vec<PathBuf>,
-    file_tx: &mpsc::Sender<FileMsg>,
-    rules: &RuleEngine,
-    max_depth: usize,
-    token: &CancellationToken,
-    stats: &PipelineStats,
-) -> Result<(), WalkerError> {
-    let sender = file_tx.clone();
-    let token = token.clone();
-    let ctx = BlockingCtx {
-        rules: rules as *const RuleEngine,
-        stats: stats as *const PipelineStats,
-    };
+/// Never reported: the output database and its sidecars.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SkipSet {
+    ids: HashSet<(u64, u64)>,
+    paths: HashSet<PathBuf>,
+}
 
-    tokio::task::spawn_blocking(move || {
-        let rules = ctx.rules();
-        let stats = ctx.stats();
+/// Within `LOCAL_FDS`; walkdir has no limit of its own.
+const MAX_OPEN_DIRS: usize = 10;
 
-        for base_path in &paths {
-            let walker = WalkDir::new(base_path)
-                .follow_links(false)
-                .max_depth(max_depth);
+const DB_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
-            for entry in walker
-                .into_iter()
-                .filter_entry(|e| !should_discard_entry(rules, e))
-            {
-                if token.is_cancelled() {
-                    break;
+impl SkipSet {
+    /// Blocking. Sidecars are also matched by path, which covers those created after this call.
+    #[must_use]
+    pub(crate) fn for_database(db: &Path) -> Self {
+        let db = canonical_file_path(db);
+        let mut set = Self::default();
+        for suffix in DB_SUFFIXES {
+            let mut name = OsString::from(db.as_os_str());
+            name.push(suffix);
+            let path = PathBuf::from(name);
+            if let Ok(m) = std::fs::metadata(&path) {
+                set.ids.insert((m.dev(), m.ino()));
+            }
+            set.paths.insert(path);
+        }
+        set
+    }
+
+    fn contains(&self, path: &Path, meta: &Metadata) -> bool {
+        self.ids.contains(&(meta.dev(), meta.ino())) || self.paths.contains(path)
+    }
+}
+
+fn canonical_file_path(path: &Path) -> PathBuf {
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return p;
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match (abs.parent(), abs.file_name()) {
+        (Some(dir), Some(name)) => {
+            std::fs::canonicalize(dir).map_or_else(|_| abs.clone(), |d| d.join(name))
+        }
+        _ => abs,
+    }
+}
+
+/// Keeps scans of different machines apart in one database.
+#[must_use]
+pub(crate) fn local_host() -> Arc<str> {
+    format!("local:{}", crate::sys::hostname()).into()
+}
+
+/// Owned, so aborting `run_local` cannot free any of it.
+#[derive(Clone)]
+pub(crate) struct LocalEnv {
+    pub rules: Arc<RuleSet>,
+    pub stats: Arc<PipelineStats>,
+    pub files: mpsc::Sender<FileJob>,
+    pub sink: SinkTx,
+    pub cancel: CancellationToken,
+    pub skip: Arc<SkipSet>,
+    pub host: Arc<str>,
+    pub max_depth: usize,
+    /// Files sent per root before the walk stops with `budget_exhausted`.
+    pub max_files: NonZeroU64,
+}
+
+/// Sends one walk report per root, also for the roots a cancel or a closed channel kept from being
+/// walked. An aborted caller does not stop the blocking thread; it stops at its next cancel check
+/// or failed send.
+pub(crate) async fn run_local(
+    env: LocalEnv,
+    roots: Vec<LocalRoot>,
+) -> Result<WalkSummary, WalkError> {
+    let rt = Handle::current();
+    match tokio::task::spawn_blocking(move || walk_roots(&rt, &env, roots)).await {
+        Ok(result) => result,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // Only when the runtime shuts down under the walk.
+        Err(_) => Ok(WalkSummary::default()),
+    }
+}
+
+#[derive(Debug)]
+enum Stop {
+    /// The root itself could not be read.
+    Root(io::Error),
+    Budget,
+    Files,
+    Sink,
+}
+
+impl Stop {
+    fn into_walk_error(self) -> Option<WalkError> {
+        match self {
+            Self::Root(_) | Self::Budget => None,
+            Self::Files => Some(WalkError::FilesClosed),
+            Self::Sink => Some(WalkError::SinkClosed),
+        }
+    }
+}
+
+fn walk_roots(
+    rt: &Handle,
+    env: &LocalEnv,
+    roots: Vec<LocalRoot>,
+) -> Result<WalkSummary, WalkError> {
+    let mut stopped: Option<WalkError> = None;
+    let mut summary = WalkSummary::default();
+    for (id, root) in (0u32..).zip(roots) {
+        summary.exports_received += 1;
+        let ctx = Arc::new(ExportCtx::local(ExportId(id), Arc::clone(&env.host), &root));
+        let mut counts = WalkCounts::default();
+        let status = if env.cancel.is_cancelled() {
+            WalkStatus::Cancelled
+        } else if let Some(e) = &stopped {
+            WalkStatus::Failed(WalkFailure::ExportFatal(e.to_string()))
+        } else {
+            let result = Walk {
+                rt,
+                env,
+                ctx: &ctx,
+                counts: &mut counts,
+            }
+            .run(&root);
+            let status = status_of(&result, &counts, &env.cancel);
+            stopped = result.err().and_then(Stop::into_walk_error);
+            status
+        };
+        if matches!(status, WalkStatus::Complete | WalkStatus::Partial) {
+            summary.exports_walked += 1;
+        }
+        warn_outcome(&root, &status, &counts);
+        let report = ExportWalkReport {
+            host: Arc::clone(&ctx.host),
+            export: ctx.export.clone(),
+            status,
+            counts,
+        };
+        if env.sink.blocking_report(report).is_err() {
+            tracing::debug!(root = %server_path(&root.path), "output sink closed; walk report not saved");
+        }
+    }
+    stopped.map_or(Ok(summary), Err)
+}
+
+fn status_of(
+    result: &Result<(), Stop>,
+    counts: &WalkCounts,
+    cancel: &CancellationToken,
+) -> WalkStatus {
+    match result {
+        Err(Stop::Root(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+            WalkStatus::Failed(WalkFailure::Denied)
+        }
+        Err(Stop::Root(e)) => WalkStatus::Failed(WalkFailure::ExportFatal(e.to_string())),
+        _ if cancel.is_cancelled() => WalkStatus::Cancelled,
+        Err(Stop::Files) => {
+            WalkStatus::Failed(WalkFailure::ExportFatal(WalkError::FilesClosed.to_string()))
+        }
+        Err(Stop::Sink) => {
+            WalkStatus::Failed(WalkFailure::ExportFatal(WalkError::SinkClosed.to_string()))
+        }
+        Err(Stop::Budget) => WalkStatus::Partial,
+        Ok(()) if counts.dirs_denied + counts.dirs_failed + counts.depth_truncated > 0 => {
+            WalkStatus::Partial
+        }
+        Ok(()) => WalkStatus::Complete,
+    }
+}
+
+fn warn_outcome(root: &LocalRoot, status: &WalkStatus, c: &WalkCounts) {
+    let root = server_path(&root.path);
+    match status {
+        WalkStatus::Failed(WalkFailure::Denied) => {
+            tracing::warn!("cannot walk {root}: permission denied");
+        }
+        WalkStatus::Failed(WalkFailure::ExportFatal(e)) => {
+            tracing::warn!("cannot walk {root}: {e}")
+        }
+        WalkStatus::Partial if c.budget_exhausted => tracing::warn!(
+            "walked {root} partly: {} reached after {} files",
+            Budget::Files,
+            c.files
+        ),
+        WalkStatus::Partial => tracing::warn!(
+            "walked {root} with gaps: {} directories denied, {} failed, {} not entered (max depth)",
+            c.dirs_denied,
+            c.dirs_failed,
+            c.depth_truncated
+        ),
+        _ => {}
+    }
+}
+
+struct Walk<'a> {
+    rt: &'a Handle,
+    env: &'a LocalEnv,
+    ctx: &'a Arc<ExportCtx>,
+    counts: &'a mut WalkCounts,
+}
+
+impl Walk<'_> {
+    fn run(&mut self, root: &LocalRoot) -> Result<(), Stop> {
+        let env = self.env;
+        let mask = env
+            .rules
+            .discard_mask(&DirSubject::new(server_path(&root.path).as_str()));
+        let mut entries = WalkDir::new(&root.path)
+            .follow_links(false)
+            .max_depth(env.max_depth)
+            .max_open(MAX_OPEN_DIRS)
+            .into_iter();
+        // walkdir opens a directory after yielding it, so a failed open is the very next item, at
+        // the directory's own depth. A failed read has the same path one level deeper.
+        let mut opened: Option<(PathBuf, usize)> = None;
+        while let Some(next) = entries.next() {
+            if env.cancel.is_cancelled() {
+                return Ok(());
+            }
+            let listing = opened.take();
+            let entry = match next {
+                Ok(entry) => entry,
+                Err(e) if e.depth() == 0 => {
+                    let io = e
+                        .into_io_error()
+                        .unwrap_or_else(|| io::Error::other("walk loop"));
+                    return Err(Stop::Root(io));
                 }
-
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::debug!("Skipping entry: {}", e);
-                        continue;
+                Err(e) => {
+                    if listing.is_some_and(|(dir, depth)| {
+                        e.path() != Some(dir.as_path()) || e.depth() != depth
+                    }) {
+                        self.listed();
                     }
-                };
-
-                if entry.file_type().is_dir() {
-                    stats.inc_dirs_walked();
+                    self.dir_error(&e);
                     continue;
                 }
-
-                if !entry.file_type().is_file() {
+            };
+            if listing.is_some() {
+                self.listed();
+            }
+            let file_type = entry.file_type();
+            if file_type.is_dir() {
+                let path = server_path(entry.path());
+                let verdict = env
+                    .rules
+                    .classify_dir(&DirSubject::new(path.as_str()), &mask);
+                if entry.depth() > 0 && verdict.is_discarded() {
+                    env.stats.inc(Counter::DirsDiscarded);
+                    entries.skip_current_dir();
                     continue;
                 }
-
-                let metadata = match entry.metadata() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tracing::debug!("Skipping {}: {}", entry.path().display(), e);
-                        continue;
-                    }
-                };
-                let file_path = entry
-                    .path()
-                    .strip_prefix(base_path)
-                    .unwrap_or(entry.path())
-                    .to_string_lossy()
-                    .into_owned();
-                let full_path = entry.into_path();
-
-                if sender
-                    .blocking_send(FileMsg {
-                        host: "local".to_string(),
-                        export_path: base_path.display().to_string(),
-                        file_path,
-                        file_handle: NfsFh::default(),
-                        attrs: NfsAttrs::from_metadata(&metadata),
-                        reader: FileReader::Local {
-                            path: full_path.clone(),
-                        },
-                        // Local reads don't use NFS; version is unused here.
-                        nfs_version: NfsVersion::V3,
-                        harvested_uids: vec![],
-                    })
-                    .is_err()
-                {
-                    return Err(WalkerError::ChannelClosed);
+                self.dir_hits(&entry, path, &verdict.hits)?;
+                if entry.depth() >= env.max_depth {
+                    env.stats.inc(Counter::DirsDepthTruncated);
+                    self.counts.depth_truncated += 1;
+                } else {
+                    let depth = entry.depth();
+                    opened = Some((entry.into_path(), depth));
                 }
-                stats.inc_files_discovered();
+            } else if file_type.is_file() || file_type.is_symlink() {
+                self.file(entry)?;
+            } else {
+                env.stats.inc(Counter::EntriesSkipped);
             }
         }
-
+        if opened.is_some() {
+            self.listed();
+        }
         Ok(())
-    })
-    .await
-    .map_err(|e| WalkerError::Io(std::io::Error::other(e.to_string())))?
+    }
+
+    fn listed(&mut self) {
+        self.env.stats.inc(Counter::DirsWalked);
+        self.counts.dirs += 1;
+    }
+
+    fn dir_error(&mut self, e: &walkdir::Error) {
+        let (counter, count) = match e.io_error().map(io::Error::kind) {
+            Some(io::ErrorKind::PermissionDenied) => {
+                (Counter::DirsDenied, &mut self.counts.dirs_denied)
+            }
+            Some(io::ErrorKind::NotFound) => {
+                (Counter::DirsVanished, &mut self.counts.dirs_vanished)
+            }
+            _ => (Counter::DirsFailed, &mut self.counts.dirs_failed),
+        };
+        *count += 1;
+        self.env.stats.inc(counter);
+        if let (Some(path), Some(io)) = (e.path(), e.io_error()) {
+            tracing::debug!("skipping {}: {io}", server_path(path));
+        }
+    }
+
+    fn file(&mut self, entry: DirEntry) -> Result<(), Stop> {
+        let env = self.env;
+        let meta = match std::fs::symlink_metadata(entry.path()) {
+            Ok(m) => m,
+            Err(e) => {
+                env.stats.inc(Counter::EntriesSkipped);
+                tracing::debug!("skipping {}: {e}", server_path(entry.path()));
+                return Ok(());
+            }
+        };
+        if env.skip.contains(entry.path(), &meta) {
+            tracing::debug!(
+                "skipping {}: the output database",
+                server_path(entry.path())
+            );
+            return Ok(());
+        }
+        if self.counts.files >= env.max_files.get() {
+            self.counts.budget_exhausted = true;
+            return Err(Stop::Budget);
+        }
+        let attrs = NfsAttrs::from_metadata(&meta);
+        let symlink = attrs.file_type == crate::nfs::NfsFileType::Symlink;
+        let job = FileJob {
+            export: Arc::clone(self.ctx),
+            path: server_path(entry.path()),
+            handle: FileHandle::Local(entry.into_path()),
+            attrs,
+            listed_as: None,
+            credit: None,
+        };
+        env.files.blocking_send(job).map_err(|_| Stop::Files)?;
+        if symlink {
+            env.stats.inc(Counter::SymlinksSeen);
+        }
+        env.stats.inc(Counter::FilesDiscovered);
+        self.counts.files += 1;
+        Ok(())
+    }
+
+    fn dir_hits(&self, entry: &DirEntry, path: ServerPath, hits: &[RuleHit]) -> Result<(), Stop> {
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let env = self.env;
+        let stat = match std::fs::symlink_metadata(entry.path()) {
+            Ok(m) => FileStat::from(&NfsAttrs::from_metadata(&m)),
+            Err(e) => {
+                tracing::debug!("directory hits on {path} not reported: {e}");
+                return Ok(());
+            }
+        };
+        let dir = FileRef::new(&*self.ctx.host, self.ctx.export.clone(), path);
+        for hit in hits {
+            match self
+                .rt
+                .block_on(env.sink.send(finding(&dir, &stat, hit, None), &env.cancel))
+            {
+                Ok(()) => env.stats.inc(Counter::FindingsEmitted),
+                Err(SendError::Cancelled) => return Ok(()),
+                Err(SendError::Closed) => return Err(Stop::Sink),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn server_path(path: &Path) -> ServerPath {
+    ServerPath::from_bytes(path.as_os_str().as_bytes())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::path::Path;
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
-
-    use crate::classifier::load_embedded_defaults;
-
-    fn empty_rules() -> Arc<RuleEngine> {
-        Arc::new(RuleEngine::compile(vec![]).unwrap())
-    }
-
-    fn default_rules() -> Arc<RuleEngine> {
-        Arc::new(RuleEngine::compile(load_embedded_defaults().unwrap()).unwrap())
-    }
-
-    fn create_test_tree(dir: &Path) {
-        fs::write(dir.join("file1.txt"), "hello").unwrap();
-        fs::write(dir.join("file2.env"), "SECRET=value").unwrap();
-        fs::create_dir_all(dir.join("subdir")).unwrap();
-        fs::write(dir.join("subdir/nested.key"), "key data").unwrap();
-        fs::create_dir_all(dir.join("node_modules")).unwrap();
-        fs::write(dir.join("node_modules/package.json"), "{}").unwrap();
-    }
-
-    #[tokio::test]
-    async fn local_walker_sends_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        create_test_tree(tmp.path());
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        drop(tx);
-        let mut items = Vec::new();
-        while let Some(msg) = rx.recv().await {
-            items.push(msg);
-        }
-        // 4 files: file1.txt, file2.env, subdir/nested.key, node_modules/package.json
-        assert_eq!(items.len(), 4);
-
-        for item in &items {
-            assert_eq!(item.host, "local");
-            assert_eq!(item.export_path, tmp.path().display().to_string());
-            assert_eq!(item.file_handle, NfsFh::default());
-        }
-    }
-
-    #[tokio::test]
-    async fn local_walker_file_path_is_relative() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp.path().join("subdir")).unwrap();
-        fs::write(tmp.path().join("subdir/nested.txt"), "data").unwrap();
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        drop(tx);
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(msg.file_path, "subdir/nested.txt");
-    }
-
-    #[tokio::test]
-    async fn local_walker_uses_local_reader() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join("test.txt"), "data").unwrap();
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        drop(tx);
-        let msg = rx.recv().await.unwrap();
-        let expected_path = tmp.path().join("test.txt");
-        assert!(
-            matches!(msg.reader, FileReader::Local { ref path } if *path == expected_path),
-            "expected Local reader with path {:?}, got {:?}",
-            expected_path,
-            msg.reader
-        );
-    }
-
-    #[tokio::test]
-    async fn local_walker_attrs_from_metadata() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Write exactly 42 bytes
-        fs::write(tmp.path().join("sized.txt"), "a]".repeat(21)).unwrap();
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        drop(tx);
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(msg.attrs.size, 42);
-        assert!(msg.attrs.is_file());
-    }
-
-    #[tokio::test]
-    async fn local_walker_skips_directories() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp.path().join("emptydir")).unwrap();
-        fs::write(tmp.path().join("file.txt"), "data").unwrap();
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        drop(tx);
-        let mut items = Vec::new();
-        while let Some(msg) = rx.recv().await {
-            items.push(msg);
-        }
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].file_path, "file.txt");
-    }
-
-    #[tokio::test]
-    async fn local_walker_does_not_follow_symlinks() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join("real.txt"), "data").unwrap();
-        std::os::unix::fs::symlink(tmp.path().join("real.txt"), tmp.path().join("link.txt"))
-            .unwrap();
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        drop(tx);
-        let mut items = Vec::new();
-        while let Some(msg) = rx.recv().await {
-            items.push(msg);
-        }
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].file_path, "real.txt");
-    }
-
-    #[tokio::test]
-    async fn local_walker_respects_max_depth() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join("root.txt"), "root").unwrap();
-        fs::create_dir_all(tmp.path().join("a/b/c")).unwrap();
-        fs::write(tmp.path().join("a/shallow.txt"), "shallow").unwrap();
-        fs::write(tmp.path().join("a/b/c/deep.txt"), "deep").unwrap();
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            2,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        drop(tx);
-        let mut items = Vec::new();
-        while let Some(msg) = rx.recv().await {
-            items.push(msg);
-        }
-        let paths: Vec<&str> = items.iter().map(|m| m.file_path.as_str()).collect();
-        assert!(paths.contains(&"root.txt"));
-        assert!(paths.contains(&"a/shallow.txt"));
-        assert!(!paths.contains(&"a/b/c/deep.txt"));
-    }
-
-    #[tokio::test]
-    async fn local_walker_discard_prunes_directory() {
-        let tmp = tempfile::Builder::new()
-            .prefix("niffler-test-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .unwrap();
-        fs::create_dir_all(tmp.path().join("node_modules")).unwrap();
-        fs::write(tmp.path().join("node_modules/package.json"), "{}").unwrap();
-        fs::create_dir_all(tmp.path().join("src")).unwrap();
-        fs::write(tmp.path().join("src/main.rs"), "fn main(){}").unwrap();
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = default_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        drop(tx);
-        let mut items = Vec::new();
-        while let Some(msg) = rx.recv().await {
-            items.push(msg);
-        }
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].file_path, "src/main.rs");
-    }
-
-    #[tokio::test]
-    async fn local_walker_cancellation_stops() {
-        let tmp = tempfile::tempdir().unwrap();
-        create_test_tree(tmp.path());
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        token.cancel();
-        let stats = PipelineStats::default();
-
-        let result = walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await;
-        assert!(result.is_ok());
-
-        drop(tx);
-        let mut items = Vec::new();
-        while let Some(msg) = rx.recv().await {
-            items.push(msg);
-        }
-        assert_eq!(items.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn local_walker_increments_stats() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join("a.txt"), "a").unwrap();
-        fs::write(tmp.path().join("b.txt"), "b").unwrap();
-        fs::write(tmp.path().join("c.txt"), "c").unwrap();
-
-        let (tx, _rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(stats.files_discovered.load(Ordering::Relaxed), 3);
-    }
-
-    #[tokio::test]
-    async fn local_walker_multiple_base_paths() {
-        let tmp_a = tempfile::tempdir().unwrap();
-        let tmp_b = tempfile::tempdir().unwrap();
-        fs::write(tmp_a.path().join("a1.txt"), "a1").unwrap();
-        fs::write(tmp_a.path().join("a2.txt"), "a2").unwrap();
-        fs::write(tmp_b.path().join("b1.txt"), "b1").unwrap();
-        fs::write(tmp_b.path().join("b2.txt"), "b2").unwrap();
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp_a.path().to_path_buf(), tmp_b.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        drop(tx);
-        let mut items = Vec::new();
-        while let Some(msg) = rx.recv().await {
-            items.push(msg);
-        }
-        assert_eq!(items.len(), 4);
-
-        let export_a = tmp_a.path().display().to_string();
-        let export_b = tmp_b.path().display().to_string();
-        assert_eq!(
-            items.iter().filter(|m| m.export_path == export_a).count(),
-            2
-        );
-        assert_eq!(
-            items.iter().filter(|m| m.export_path == export_b).count(),
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn local_walker_continues_on_io_error() {
-        // IO errors on individual entries should not abort the entire walk.
-        // We can't easily inject walkdir errors, but we verify that creating a
-        // permission-denied directory doesn't crash.
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join("good.txt"), "data").unwrap();
-
-        let (tx, mut rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        let result = walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await;
-        assert!(result.is_ok());
-
-        drop(tx);
-        let mut items = Vec::new();
-        while let Some(msg) = rx.recv().await {
-            items.push(msg);
-        }
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].file_path, "good.txt");
-    }
-
-    #[tokio::test]
-    async fn local_walker_increments_dirs_walked() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp.path().join("dir_a")).unwrap();
-        fs::create_dir_all(tmp.path().join("dir_b")).unwrap();
-        fs::write(tmp.path().join("dir_a/file.txt"), "data").unwrap();
-
-        let (tx, _rx) = mpsc::channel::<FileMsg>(100);
-        let rules = empty_rules();
-        let token = CancellationToken::new();
-        let stats = PipelineStats::default();
-
-        walk_local_paths(
-            vec![tmp.path().to_path_buf()],
-            &tx,
-            &rules,
-            50,
-            &token,
-            &stats,
-        )
-        .await
-        .unwrap();
-
-        // root dir + dir_a + dir_b = 3 directories
-        assert!(
-            stats.dirs_walked.load(Ordering::Relaxed) >= 3,
-            "expected at least 3 dirs walked, got {}",
-            stats.dirs_walked.load(Ordering::Relaxed)
-        );
-    }
-}
+mod tests;

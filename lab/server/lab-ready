@@ -1,0 +1,6 @@
+#!/bin/sh
+rpcinfo -T tcp 127.0.0.1 nfs 3 >/dev/null 2>&1 &&
+rpcinfo -T tcp 127.0.0.1 nfs 4 >/dev/null 2>&1 &&
+rpcinfo -T tcp 127.0.0.1 mountd 3 >/dev/null 2>&1 &&
+showmount -e 127.0.0.1 2>/dev/null | grep -q '^/srv/nfs/fixtures ' &&
+test -e /run/lab-ready

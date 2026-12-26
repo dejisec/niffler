@@ -1,0 +1,98 @@
+From 03882db5ba07f489e88bfc58c060849586dc127e Mon Sep 17 00:00:00 2001
+From: davidlei <davidleitw@gmail.com>
+Date: Thu, 3 Dec 2026 20:38:36 +0800
+Subject: nfs4: send the anonymous stateid in chmod, chown and utimes by path
+
+nfs_chmod(), nfs_chown(), nfs_utimes() and their l* variants send
+SETATTR right after a path lookup, without opening the file. So
+nfs4_op_chmod(), nfs4_op_chown() and nfs4_op_utimes() get no fh and
+never write the stateid. The op array comes from malloc(), so the
+stateid on the wire is whatever that memory held before. NetApp ONTAP
+checks it and fails the call with NFS4ERR_STALE_STATEID or
+NFS4ERR_BAD_STATEID. knfsd only checks the stateid when the size
+changes, so Linux servers accept the garbage.
+
+Clear the SETATTR arguments first, as the other op builders do. A
+SETATTR that does not change the size may send the anonymous stateid,
+which is all zeros (RFC 7530 sections 9.1.4.3 and 16.32.4). Calls that
+pass an fh still copy its stateid.
+
+prog_nfs4_setattr_stateid fills freed heap memory with 0xa5, sends the
+three calls to a fake server over a socketpair and checks the stateid
+it receives. It fails without this change.
+
+Fixes #644.
+---
+ lib/nfs_v4.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/lib/nfs_v4.c b/lib/nfs_v4.c
+index 9305766..ee5691e 100644
+--- a/lib/nfs_v4.c
++++ b/lib/nfs_v4.c
+@@ -992,20 +992,21 @@ nfs4_op_truncate(struct nfs_context *nfs, nfs_argop4 *op, struct nfsfh *fh,
+ static int
+ nfs4_op_chmod(struct nfs_context *nfs, nfs_argop4 *op, struct nfsfh *fh,
+               void *sabuf)
+ {
+         SETATTR4args *saargs;
+         static uint32_t mask[2] = {0,
+                                    1 << (FATTR4_MODE - 32)};
+ 
+         op[0].argop = OP_SETATTR;
+         saargs = &op[0].nfs_argop4_u.opsetattr;
++        memset(saargs, 0, sizeof(*saargs));
+         if (fh) {
+                 saargs->stateid.seqid = fh->stateid.seqid;
+                 memcpy(saargs->stateid.other, fh->stateid.other, 12);
+         }
+ 
+         saargs->obj_attributes.attrmask.bitmap4_len = 2;
+         saargs->obj_attributes.attrmask.bitmap4_val = mask;
+ 
+         saargs->obj_attributes.attr_vals.attrlist4_len = 4;
+         saargs->obj_attributes.attr_vals.attrlist4_val = sabuf;
+@@ -1017,20 +1018,21 @@ static int
+ nfs4_op_chown(struct nfs_context *nfs, nfs_argop4 *op, struct nfsfh *fh,
+               void *sabuf, int len)
+ {
+         SETATTR4args *saargs;
+         static uint32_t mask[2] = {0,
+                                    1 << (FATTR4_OWNER - 32) |
+                                    1 << (FATTR4_OWNER_GROUP - 32)};
+ 
+         op[0].argop = OP_SETATTR;
+         saargs = &op[0].nfs_argop4_u.opsetattr;
++        memset(saargs, 0, sizeof(*saargs));
+         if (fh) {
+                 saargs->stateid.seqid = fh->stateid.seqid;
+                 memcpy(saargs->stateid.other, fh->stateid.other, 12);
+         }
+ 
+         saargs->obj_attributes.attrmask.bitmap4_len = 2;
+         saargs->obj_attributes.attrmask.bitmap4_val = mask;
+ 
+         saargs->obj_attributes.attr_vals.attrlist4_len = len;
+         saargs->obj_attributes.attr_vals.attrlist4_val = sabuf;
+@@ -1042,20 +1044,21 @@ static int
+ nfs4_op_utimes(struct nfs_context *nfs, nfs_argop4 *op, struct nfsfh *fh,
+                void *sabuf, int len)
+ {
+         SETATTR4args *saargs;
+         static uint32_t mask[2] = {0,
+                                    1 << (FATTR4_TIME_ACCESS_SET - 32) |
+                                    1 << (FATTR4_TIME_MODIFY_SET - 32)};
+ 
+         op[0].argop = OP_SETATTR;
+         saargs = &op[0].nfs_argop4_u.opsetattr;
++        memset(saargs, 0, sizeof(*saargs));
+         if (fh) {
+                 saargs->stateid.seqid = fh->stateid.seqid;
+                 memcpy(saargs->stateid.other, fh->stateid.other, 12);
+         }
+ 
+         saargs->obj_attributes.attrmask.bitmap4_len = 2;
+         saargs->obj_attributes.attrmask.bitmap4_val = mask;
+ 
+         saargs->obj_attributes.attr_vals.attrlist4_len = len;
+         saargs->obj_attributes.attr_vals.attrlist4_val = sabuf;

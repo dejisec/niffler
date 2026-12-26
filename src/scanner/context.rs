@@ -1,158 +1,130 @@
-/// Extract context around a match position, sanitizing control characters.
-pub fn extract_context(
-    content: &str,
-    match_start: usize,
-    match_end: usize,
-    context_bytes: usize,
-) -> String {
-    if content.is_empty() {
-        return String::new();
-    }
+use std::ops::Range;
 
-    let mut start = match_start.saturating_sub(context_bytes);
-    while start > 0 && !content.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut end = (match_end + context_bytes).min(content.len());
-    while end < content.len() && !content.is_char_boundary(end) {
-        end += 1;
-    }
-    let raw = &content[start..end];
+use crate::classifier::HitSpan;
+use crate::core::Evidence;
+use crate::core::display::escape_bytes_into;
 
-    raw.chars()
-        .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+/// Longer matches are shown as their first and last `MATCH_CAP / 2` bytes around an ellipsis.
+pub(crate) const MATCH_CAP: usize = 256;
+/// Context per side, whatever the rule says.
+pub(crate) const MAX_CONTEXT_BYTES: usize = 4096;
+const ELLIPSIS: &str = "\u{2026}";
+
+/// Input ranges; `mark` is the highlighted one.
+struct Layout {
+    before: Range<usize>,
+    head: Range<usize>,
+    tail: Option<Range<usize>>,
+    after: Range<usize>,
+    mark: Range<usize>,
 }
 
-/// Extract context around a match position in raw bytes, hex-escaping non-printable bytes.
-pub fn extract_context_bytes(
-    content: &[u8],
-    match_start: usize,
-    match_end: usize,
-    context_bytes: usize,
-) -> String {
-    if content.is_empty() {
-        return String::new();
+impl Layout {
+    fn new(
+        len: usize,
+        span: &HitSpan,
+        context_bytes: usize,
+        boundary: impl Fn(usize) -> bool,
+    ) -> Self {
+        let floor = |mut i: usize| {
+            while !boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        let ceil = |mut i: usize| {
+            while !boundary(i) {
+                i += 1;
+            }
+            i
+        };
+        let end = floor(span.matched.end.min(len));
+        let start = floor(span.matched.start.min(end));
+        let window = context_bytes.min(MAX_CONTEXT_BYTES);
+        let before = ceil(start.saturating_sub(window))..start;
+        let after = end..floor(end.saturating_add(window).min(len));
+        let (head, tail) = if end - start > MATCH_CAP {
+            let half = MATCH_CAP / 2;
+            (start..floor(start + half), Some(ceil(end - half)..end))
+        } else {
+            (start..end, None)
+        };
+        let shown = |s: &Range<usize>| match &tail {
+            None => true,
+            Some(tail) => s.end <= head.end || s.start >= tail.start,
+        };
+        let mark = span
+            .secret
+            .clone()
+            .filter(|s| {
+                start <= s.start
+                    && s.start < s.end
+                    && s.end <= end
+                    && boundary(s.start)
+                    && boundary(s.end)
+            })
+            .filter(shown)
+            .unwrap_or(start..end);
+        Self {
+            before,
+            head,
+            tail,
+            after,
+            mark,
+        }
     }
 
-    let start = match_start.saturating_sub(context_bytes);
-    let end = (match_end + context_bytes).min(content.len());
-    let raw = &content[start..end];
-
-    raw.iter()
-        .map(|&b| {
-            if b.is_ascii_graphic() || b == b' ' || b == b'\n' || b == b'\t' {
-                (b as char).to_string()
-            } else {
-                format!("\\x{b:02x}")
+    fn render(&self, push: impl Fn(&mut String, Range<usize>)) -> Evidence {
+        let mut out = String::new();
+        let marks = [self.mark.start, self.mark.end];
+        let mut at = [None, None];
+        let pieces = [
+            Some(self.before.clone()),
+            Some(self.head.clone()),
+            self.tail.clone(),
+            Some(self.after.clone()),
+        ];
+        for (i, piece) in pieces.into_iter().enumerate() {
+            let Some(piece) = piece else { continue };
+            if i == 2 {
+                out.push_str(ELLIPSIS);
             }
-        })
-        .collect()
+            let mut from = piece.start;
+            for (slot, &p) in at.iter_mut().zip(&marks) {
+                if slot.is_none() && from <= p && p <= piece.end {
+                    push(&mut out, from..p);
+                    from = p;
+                    *slot = Some(out.len());
+                }
+            }
+            push(&mut out, from..piece.end);
+        }
+        let span = match at {
+            [Some(s), Some(e)] => Some(s..e),
+            _ => None,
+        };
+        Evidence::new(out, span)
+    }
+}
+
+/// Raw text around the accepted match of a `SpanBase::Text` hit, at most `context_bytes`
+/// (capped at [`MAX_CONTEXT_BYTES`]) each side, snapped inward to char boundaries; the span
+/// covers the secret group if the pattern has one, else the match. Nothing is sanitized here.
+#[must_use]
+pub(crate) fn excerpt(text: &str, span: &HitSpan, context_bytes: usize) -> Evidence {
+    Layout::new(text.len(), span, context_bytes, |i| {
+        text.is_char_boundary(i)
+    })
+    .render(|out, r| out.push_str(text.get(r).unwrap_or_default()))
+}
+
+/// As [`excerpt`] for a `SpanBase::Raw` hit, `escape_bytes`-escaped into one string with the
+/// span computed on the escaped text.
+#[must_use]
+pub(crate) fn excerpt_bytes(raw: &[u8], span: &HitSpan, context_bytes: usize) -> Evidence {
+    Layout::new(raw.len(), span, context_bytes, |_| true)
+        .render(|out, r| escape_bytes_into(out, raw.get(r).unwrap_or_default()))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn context_match_at_middle() {
-        let content = "before PASSWORD=secret after";
-        let match_start = content.find("PASSWORD=secret").unwrap();
-        let match_end = match_start + "PASSWORD=secret".len();
-        let ctx = extract_context(content, match_start, match_end, 200);
-        assert!(ctx.contains("PASSWORD=secret"));
-        assert!(ctx.contains("before"));
-        assert!(ctx.contains("after"));
-    }
-
-    #[test]
-    fn context_match_at_start() {
-        let content = "SECRET=val rest of file";
-        let ctx = extract_context(content, 0, 10, 10);
-        assert!(ctx.starts_with("SECRET=val"));
-    }
-
-    #[test]
-    fn context_match_at_end() {
-        let content = "preamble API_KEY=abc123";
-        let match_start = content.find("API_KEY=abc123").unwrap();
-        let match_end = content.len();
-        let ctx = extract_context(content, match_start, match_end, 10);
-        assert!(ctx.contains("API_KEY=abc123"));
-        assert!(ctx.contains("preamble"));
-    }
-
-    #[test]
-    fn context_clips_to_content_boundaries() {
-        let content = "short content here!!";
-        let ctx = extract_context(content, 5, 10, 1000);
-        assert!(ctx.len() <= content.len());
-    }
-
-    #[test]
-    fn context_strips_control_characters() {
-        let content = "pass=\x01\x02value\x03";
-        let ctx = extract_context(content, 0, content.len(), 200);
-        assert!(ctx.contains("pass="));
-        assert!(ctx.contains("value"));
-        assert!(!ctx.contains('\x01'));
-        assert!(!ctx.contains('\x02'));
-        assert!(!ctx.contains('\x03'));
-    }
-
-    #[test]
-    fn context_empty_content() {
-        let ctx = extract_context("", 0, 0, 200);
-        assert!(ctx.is_empty());
-    }
-
-    #[test]
-    fn context_snaps_to_char_boundary() {
-        // "café" — 'é' is 2 bytes (0xC3 0xA9), starts at byte index 3
-        let content = "café=secret here";
-        // context_bytes=2 from match_start=5 would land at byte 3, mid-char
-        let match_start = content.find("=secret").unwrap(); // byte 5
-        let match_end = match_start + "=secret".len();
-        let ctx = extract_context(content, match_start, match_end, 2);
-        assert!(ctx.contains("=secret"));
-        // Should not panic, and should include 'é' since boundary snaps back
-        assert!(ctx.contains('é'));
-    }
-
-    #[test]
-    fn context_bytes_null_bytes_escaped() {
-        let content: &[u8] = &[0x00, 0x41, 0x00];
-        let ctx = extract_context_bytes(content, 0, 3, 0);
-        assert!(ctx.contains("\\x00"));
-        assert!(ctx.contains('A'));
-    }
-
-    #[test]
-    fn context_bytes_empty_content() {
-        let ctx = extract_context_bytes(&[], 0, 0, 200);
-        assert!(ctx.is_empty());
-    }
-
-    #[test]
-    fn context_bytes_extracts_around_match() {
-        let content: &[u8] = &[0x41, 0x42, 0x30, 0x82, 0x03, 0x45, 0x43, 0x44];
-        // match is bytes 2..4 (0x30, 0x82), context_bytes=1
-        let ctx = extract_context_bytes(content, 2, 4, 1);
-        // Should include B (0x42) before and \x03 after
-        assert!(ctx.contains('B'));
-        assert!(ctx.contains("\\x82"));
-        assert!(ctx.contains("\\x03"));
-    }
-
-    #[test]
-    fn context_bytes_printable_preserved() {
-        let ctx = extract_context_bytes(b"hello world", 0, 5, 0);
-        assert_eq!(ctx, "hello");
-    }
-}
+mod tests;

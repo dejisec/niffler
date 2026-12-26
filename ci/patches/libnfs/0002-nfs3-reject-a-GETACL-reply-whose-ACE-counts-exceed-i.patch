@@ -1,0 +1,42 @@
+From 66cc3b8c18564327634b5f44e4d067e59c0061c4 Mon Sep 17 00:00:00 2001
+From: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+Date: Sat, 21 Nov 2026 05:46:38 +1000
+Subject: nfs3: reject a GETACL reply whose ACE counts exceed its arrays
+
+GETACL3resok carries ace_count and default_ace_count separately from the
+ace<> and default_ace<> arrays. nfs3_getacl_cb() allocated and copied
+ace_count entries without checking them against the decoded array
+length, so a reply with a larger count read past the array and handed
+those bytes to the application, or dereferenced NULL for an empty
+array.
+
+nfs3_getacl_async() always asks for the entries as well as the counts,
+so a reply where they differ is malformed. Fail it with -EIO.
+
+Reported-by: Kun-Wei Wu <kunweiwu2004@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+---
+ lib/nfs_v3.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/lib/nfs_v3.c b/lib/nfs_v3.c
+index 43a12f1..b9a9289 100644
+--- a/lib/nfs_v3.c
++++ b/lib/nfs_v3.c
+@@ -3852,6 +3852,15 @@ nfs3_getacl_cb(struct rpc_context *rpc, int status, void *command_data,
+ 	}
+         memset(&acl, 0, sizeof(acl));
+         resok = &res->GETACL3res_u.resok;
++        if (resok->ace_count > resok->ace.ace_len ||
++            resok->default_ace_count >
++            resok->default_ace.default_ace_len) {
++                nfs_set_error(nfs, "NFS: GETACL of %s returned more ACEs "
++                              "than it carried", data->saved_path);
++                data->cb(-EIO, nfs, nfs_get_error(nfs), data->private_data);
++                free_nfs_cb_data(data);
++                return;
++        }
+         acl.ace_count = resok->ace_count;
+         if (acl.ace_count) {
+                 acl.ace = calloc(acl.ace_count, sizeof(struct nfsacl_ace));

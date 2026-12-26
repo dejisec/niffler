@@ -1,72 +1,97 @@
-<tr class="detail-row">
-  <td colspan="11">
-    <div class="detail-content">
-      <div>
-        <div class="detail-section-title">Match Details</div>
-        <div class="detail-field">
-          <div class="detail-label">Rule</div>
-          <div class="detail-value">{{ finding.rule_name }}</div>
-        </div>
-        <div class="detail-field">
-          <div class="detail-label">Pattern</div>
-          <div class="detail-value mono">{{ finding.matched_pattern }}</div>
-        </div>
-        <div class="detail-actions">
-          <button type="button" class="copy-btn" data-copy="{{ finding.file_path }}" onclick="copyToClipboard(this)">Copy path</button>
-          <button type="button" class="copy-btn" data-copy="{{ finding.matched_pattern }}" onclick="copyToClipboard(this)">Copy match</button>
-        </div>
-        <div class="detail-field">
-          <div class="detail-label">Severity</div>
-          <div class="detail-value"><span class="badge badge-{{ finding.triage|lower }}">{{ finding.triage }}</span></div>
-        </div>
-        {% if finding.context.is_some() %}
-        <div class="detail-field">
-          <div class="detail-label">Context</div>
-          <div class="detail-context">{% for seg in finding.context_segments() %}{% if seg.is_match %}<mark>{{ seg.text }}</mark>{% else %}{{ seg.text }}{% endif %}{% endfor %}</div>
-        </div>
-        {% endif %}
-      </div>
-      <div>
-        <div class="detail-section-title">File Metadata</div>
-        <div class="detail-field">
-          <div class="detail-label">Host</div>
-          <div class="detail-value mono">{{ finding.host }}</div>
-        </div>
-        <div class="detail-field">
-          <div class="detail-label">Export</div>
-          <div class="detail-value mono">{{ finding.export_path }}</div>
-        </div>
-        <div class="detail-field">
-          <div class="detail-label">Path</div>
-          <div class="detail-value mono">{{ finding.file_path }}</div>
-        </div>
-        <div class="detail-field">
-          <div class="detail-label">Permissions</div>
-          <div class="detail-value detail-permissions">{{ permissions }}</div>
-        </div>
-        <div class="detail-field">
-          <div class="detail-label">UID / GID</div>
-          <div class="detail-value mono">{{ finding.file_uid }} / {{ finding.file_gid }}</div>
-        </div>
-        <div class="detail-field">
-          <div class="detail-label">Size</div>
-          <div class="detail-value mono">{{ finding.file_size }} bytes</div>
-        </div>
-        <div class="detail-field">
-          <div class="detail-label">Last Modified</div>
-          <div class="detail-value" title="{{ finding.last_modified }}">{{ finding.display_time() }}</div>
-        </div>
-        <div class="detail-section-title">Note</div>
-        <form class="note-form"
-              hx-post="/api/findings/{{ finding.id }}/note"
-              hx-target="#note-status" hx-swap="outerHTML">
-          <textarea name="note" class="note-input" rows="2" placeholder="Add a note…">{{ note }}</textarea>
-          <div class="note-form-actions">
-            <button type="submit" class="copy-btn">Save note</button>
-            <span class="note-status" id="note-status"></span>
-          </div>
-        </form>
-      </div>
+{% import "partials/_macros.html" as m -%}
+<div class="detail-content">
+  <div>
+    <h2 class="detail-section-title">Match Details</h2>
+    <div class="detail-field">
+      <div class="detail-label">Rule</div>
+      <div class="detail-value">{{ d.rule }}</div>
     </div>
-  </td>
-</tr>
+    <div class="detail-field">
+      <div class="detail-label">Rule pattern</div>
+      <div class="detail-value mono">{{ d.pattern }}</div>
+    </div>
+    <div class="detail-actions">
+      <button type="button" class="copy-btn" data-action="copy" data-copy="{{ d.copy_path.text }}"{% if d.copy_path.quoted %} title="bash/zsh ANSI-C quoted: contains control, bidi or non-UTF-8 characters"{% endif %}>Copy path{% if d.copy_path.quoted %} (quoted){% endif %}</button>
+      {% if let Some(c) = d.copy_match %}
+      <button type="button" class="copy-btn" data-action="copy" data-copy="{{ c.text }}"{% if c.quoted %} title="bash/zsh ANSI-C quoted: contains control, bidi or non-UTF-8 characters"{% endif %}>Copy match{% if c.quoted %} (quoted){% endif %}</button>
+      {% endif %}
+    </div>
+    <div class="detail-field">
+      <div class="detail-label">Severity</div>
+      <div class="detail-value detail-severity">{% call m::sev_badge(d.sev) %}{% endcall %}{% if let Some(c) = d.classifier_sev %} &middot; classifier: {% call m::sev_badge(c) %}{% endcall %}{% endif %}</div>
+    </div>
+    {% if let Some(segments) = d.context %}
+    <div class="detail-field">
+      <div class="detail-label">Context</div>
+      <div class="detail-context">{% for seg in segments %}{% if seg.is_match %}<mark>{{ seg.text }}</mark>{% else %}{{ seg.text }}{% endif %}{% endfor %}</div>
+    </div>
+    {% endif %}
+    {% if d.escaped %}
+    <p class="escape-legend"><code>\\</code> is a literal backslash; <code>\xNN</code> and <code>\u{&hellip;}</code> mark invisible characters. A rule pattern keeps its backslashes as written.</p>
+    {% endif %}
+  </div>
+  <div>
+    <h2 class="detail-section-title">File Metadata</h2>
+    <div class="detail-field">
+      <div class="detail-label">Host</div>
+      <div class="detail-value mono">{{ d.host }}</div>
+    </div>
+    <div class="detail-field">
+      <div class="detail-label">Export</div>
+      <div class="detail-value mono" dir="ltr">{{ d.export }}</div>
+    </div>
+    <div class="detail-field">
+      <div class="detail-label">Path</div>
+      <div class="detail-value mono">{% call m::path(d.full_path) %}{% endcall %}</div>
+    </div>
+    <div class="detail-field">
+      <div class="detail-label">Path in export</div>
+      <div class="detail-value mono" dir="ltr">{{ d.path_in_export }}</div>
+    </div>
+    <div class="detail-field">
+      <div class="detail-label">Permissions</div>
+      <div class="detail-value detail-permissions">{{ d.permissions }}</div>
+    </div>
+    <div class="detail-field">
+      <div class="detail-label">UID / GID</div>
+      <div class="detail-value mono">{{ d.uid }} / {{ d.gid }}</div>
+    </div>
+    <div class="detail-field">
+      <div class="detail-label">Size</div>
+      <div class="detail-value mono">{{ d.size_bytes }}</div>
+    </div>
+    <div class="detail-field">
+      <div class="detail-label">Modified</div>
+      <div class="detail-value">{{ d.mtime }}</div>
+    </div>
+    <div class="detail-field">
+      <div class="detail-label">First seen</div>
+      <div class="detail-value">{{ d.first_seen }}</div>
+    </div>
+    <div class="detail-field">
+      <div class="detail-label">Last seen</div>
+      <div class="detail-value">{{ d.last_seen }}</div>
+    </div>
+    {% if let Some(t) = d.evidence_changed %}
+    <div class="detail-field">
+      <div class="detail-label">Evidence changed</div>
+      <div class="detail-value">{{ t }}</div>
+    </div>
+    {% endif %}
+    {% if d.read_only %}
+    <h2 class="detail-section-title">Note</h2>
+    <p class="detail-note">{% if d.note.is_empty() %}No note{% else %}{{ d.note }}{% endif %}</p>
+    {% else %}
+    <form class="note-form"
+          hx-post="/api/findings/{{ d.id }}/note"
+          hx-target="find .note-status" hx-swap="innerHTML" hx-sync="this:drop">
+      <label class="detail-section-title" for="note-{{ d.id }}">Note</label>
+      <textarea id="note-{{ d.id }}" name="note" class="note-input" rows="2" placeholder="Add a note…">{{ d.note_edit }}</textarea>
+      <div class="note-form-actions">
+        <button type="submit" class="copy-btn">Save note</button>
+        <span class="note-status" role="status"></span>
+      </div>
+    </form>
+    {% endif %}
+  </div>
+</div>

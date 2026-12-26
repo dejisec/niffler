@@ -1,112 +1,26 @@
+# Content rules run on every readable file. A name rule raises what content cannot (binary stores,
+# unread files); `report = "IfUnscanned"` drops it once the content was fully scanned.
+
 [[rules]]
 name = "EnvFiles"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Regex"
-patterns = ['\.env([._](local|dev|staging|prod|production|backup|test))?$']
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns", "TokenPatterns"]
-description = "Environment variable files -- likely contain secrets"
+patterns = ['(?i)\.env(?:[._-](?:local|dev|development|stage|staging|prod|production|test))?$']
+action = "Snaffle"
+triage = "Red"
+description = "Environment variable files -- generic keys such as JWT_SECRET or APP_KEY match no content format"
 
 [[rules]]
-name = "EnvWordFiles"
+name = "TerraformState"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Regex"
-patterns = ['(^|[_\-])env([_.\-]|$)']
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns"]
-description = "Files with 'env' as a word component -- may contain environment credentials"
-
-[[rules]]
-name = "ConfigSmallExtensions"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["ini", "cfg", "conf", "cnf", "config", "hcl"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "ConnectionStrings"]
-description = "Configuration file extensions likely to contain credentials"
-
-[[rules]]
-name = "ConfigDataExtensions"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["yaml", "yml", "json", "toml", "xml"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "ConnectionStrings"]
-description = "Structured data formats that may contain credentials"
-
-[[rules]]
-name = "ShellScriptExtensions"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["sh", "bash", "zsh", "ksh", "csh"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "TokenPatterns"]
-description = "Shell scripts -- may contain hardcoded credentials"
-
-[[rules]]
-name = "PythonFiles"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["py"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns", "TokenPatterns"]
-description = "Python files -- may contain hardcoded API keys and credentials"
-
-[[rules]]
-name = "DockerFiles"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "Regex"
-patterns = ['^[Dd]ockerfile', '^docker-compose']
-action = "Relay"
-relay_targets = ["CredentialPatterns"]
-description = "Docker configuration files -- may contain embedded secrets"
-
-[[rules]]
-name = "GitCredentialFiles"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "Exact"
-patterns = [".gitconfig", ".git-credentials", ".netrc"]
-action = "Relay"
-relay_targets = ["CredentialPatterns"]
-description = "Git and network credential files"
-
-[[rules]]
-name = "AnsibleFiles"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "Regex"
-patterns = ['(?i)(playbook|inventory|vault|ansible).*\.(ya?ml|cfg|ini|txt)$']
-action = "Relay"
-relay_targets = ["CredentialPatterns"]
-description = "Ansible configuration and playbook files -- may contain vault passwords"
-
-[[rules]]
-name = "TerraformStateFiles"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "Regex"
-patterns = ['\.tfstate(\.backup)?$', '\.tfvars$', '\.tf$']
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns"]
-description = "Terraform state and variable files -- often contain cloud credentials"
-
-[[rules]]
-name = "BackupFileExtensions"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["bak", "old", "orig", "save", "swp", "sav"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "ConnectionStrings", "TokenPatterns"]
-description = "Backup and swap files -- may be copies of config files with credentials"
+patterns = ['(?i)\.tfstate$']
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "Terraform state -- resource attributes in plaintext, often including credentials"
 
 [[rules]]
 name = "HistoryFiles"
@@ -115,9 +29,10 @@ match_location = "FileName"
 match_type = "Exact"
 patterns = [
     ".bash_history", ".zsh_history", ".sh_history",
-    ".mysql_history", ".psql_history",
+    ".mysql_history", ".psql_history", ".dbshell",
     ".python_history", ".node_repl_history",
     ".lesshst", ".viminfo",
+    "ConsoleHost_history.txt",
 ]
 action = "Snaffle"
 triage = "Red"
@@ -129,19 +44,21 @@ scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Exact"
 patterns = [".boto", ".s3cfg"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns"]
-description = "Cloud storage credential files"
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "Cloud storage client configs (gsutil, s3cmd) with access keys"
 
 [[rules]]
 name = "RcloneConfig"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Exact"
-patterns = [".rclone.conf"]
-action = "Relay"
-relay_targets = ["CredentialPatterns"]
-description = "Rclone configuration with embedded credentials"
+patterns = ["rclone.conf", ".rclone.conf"]
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "Rclone configuration with remote storage credentials"
 
 [[rules]]
 name = "AppCredentialPaths"
@@ -151,11 +68,13 @@ match_type = "Glob"
 patterns = [
     "**/.gem/credentials",
     "**/.m2/settings.xml",
+    "**/.m2/settings-security.xml",
     "**/.gradle/gradle.properties",
 ]
-action = "Relay"
-relay_targets = ["CredentialPatterns"]
-description = "Application credential files at well-known dotfile paths"
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "Build tool credential files (RubyGems, Maven, Gradle)"
 
 [[rules]]
 name = "PasswordFiles"
@@ -172,30 +91,31 @@ name = "VaultPasswordFiles"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Regex"
-patterns = ['(?i)vault[_-]?pass(word)?']
+patterns = ['(?i)^\.?(?:ansible[_.-]?)?vault[_.-]?pass(?:word)?(?:[_.-]?file)?(?:\.(?:txt|sh|py|key))?$']
 action = "Snaffle"
 triage = "Red"
-description = "Vault password files -- Ansible vault, HashiCorp vault password files"
+description = "Ansible Vault password files"
 
 [[rules]]
 name = "WebAuthFiles"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Exact"
-patterns = [".htpasswd", ".htaccess"]
+patterns = [".htpasswd"]
 action = "Snaffle"
 triage = "Red"
-description = "Apache authentication and access control files"
+description = "Apache password files"
 
 [[rules]]
 name = "DbCredentialFiles"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Exact"
-patterns = [".pgpass", ".my.cnf", ".dbshell"]
-action = "Relay"
-relay_targets = ["CredentialPatterns"]
-description = "Database client credential files"
+patterns = [".my.cnf"]
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "MySQL client option file -- often holds the client password"
 
 [[rules]]
 name = "CiCdCredentials"
@@ -203,39 +123,56 @@ scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Exact"
 patterns = ["credentials.xml"]
-action = "Relay"
-relay_targets = ["CredentialPatterns"]
-description = "Jenkins and CI/CD credential stores"
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "Jenkins credential store"
+
+[[rules]]
+name = "JenkinsSecrets"
+scope = "FileEnumeration"
+match_location = "FilePath"
+match_type = "Glob"
+patterns = ["**/secrets/hudson.util.Secret", "**/secrets/master.key"]
+action = "Snaffle"
+triage = "Red"
+description = "Jenkins master key material -- decrypts every stored Jenkins credential"
 
 [[rules]]
 name = "DeploymentConfigs"
 scope = "FileEnumeration"
 match_location = "FileName"
-match_type = "Exact"
-patterns = ["unattend.xml", "customsettings.ini", "sysprep.inf"]
-action = "Relay"
-relay_targets = ["CredentialPatterns"]
-description = "Windows deployment configuration files with embedded credentials"
+match_type = "Regex"
+patterns = [
+    '(?i)^(?:auto)?unattend(?:ed)?\.xml$',
+    '(?i)^customsettings\.ini$',
+    '(?i)^sysprep\.(?:inf|xml)$',
+    '(?i)^bootstrap\.ini$',
+]
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "Windows deployment answer files (unattend, sysprep, MDT) with embedded credentials"
 
 [[rules]]
-name = "PrivateKeyExtensions"
+name = "PrivateKeyContainers"
 scope = "FileEnumeration"
 match_location = "FileExtension"
 match_type = "Exact"
-patterns = ["key", "pem", "pfx", "p12"]
-action = "Relay"
-relay_targets = ["CryptoPrivateKeys"]
-description = "Private key file extensions -- may contain key material"
+patterns = ["pfx", "p12"]
+action = "Snaffle"
+triage = "Red"
+description = "PKCS#12 bundles -- private key and certificate, binary"
 
 [[rules]]
-name = "CertificateOnlyExtensions"
+name = "CertificateFiles"
 scope = "FileEnumeration"
 match_location = "FileExtension"
 match_type = "Exact"
 patterns = ["crt", "cer"]
-action = "Snaffle"
-triage = "Yellow"
-description = "Certificate files -- public, informational only"
+action = "Relay"
+relay_targets = ["CryptoCertificates"]
+description = "Certificate files -- relay to the certificate content rule"
 
 [[rules]]
 name = "RemoteAccessConfigs"
@@ -243,92 +180,9 @@ scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Regex"
 patterns = ['(?i)^(mobaxterm\.ini|confCons\.xml)$']
-action = "Relay"
-relay_targets = ["CredentialPatterns"]
+action = "Snaffle"
+triage = "Red"
 description = "Remote access tool configuration files with stored credentials"
-
-[[rules]]
-name = "LanguageRelayRuby"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["rb"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns", "TokenPatterns"]
-description = "Ruby source files"
-
-[[rules]]
-name = "LanguageRelayPerl"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["pl", "pm"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "TokenPatterns"]
-description = "Perl source files"
-
-[[rules]]
-name = "LanguageRelayPhp"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["php"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns", "ConnectionStrings", "TokenPatterns"]
-description = "PHP source files"
-
-[[rules]]
-name = "LanguageRelayJava"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["java"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "ConnectionStrings", "NetworkCredentialPatterns", "TokenPatterns"]
-description = "Java source files"
-
-[[rules]]
-name = "LanguageRelayGo"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["go"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns", "TokenPatterns"]
-description = "Go source files"
-
-[[rules]]
-name = "LanguageRelayRust"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["rs"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "TokenPatterns"]
-description = "Rust source files"
-
-[[rules]]
-name = "LanguageRelayJs"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["js", "ts", "jsx", "tsx", "mjs"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns", "TokenPatterns"]
-description = "JavaScript and TypeScript source files"
-
-[[rules]]
-name = "NamedConfigRelay"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "Exact"
-patterns = [
-    "wp-config.php", "LocalSettings.php", "database.yml",
-    "knife.rb", "settings.py", "application.properties",
-]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "ConnectionStrings"]
-description = "Well-known application config files likely to contain credentials"
 
 [[rules]]
 name = "VpnConfigFiles"
@@ -336,73 +190,46 @@ scope = "FileEnumeration"
 match_location = "FileExtension"
 match_type = "Exact"
 patterns = ["ovpn", "tblk"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "WireguardPrivateKey"]
-description = "VPN configuration files -- may contain embedded credentials"
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "OpenVPN profiles -- may embed client keys and credentials"
 
 [[rules]]
-name = "SqlFiles"
+name = "WireguardConfigs"
 scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["sql"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "ConnectionStrings", "SqlAccountCreation", "LinuxSecrets"]
-description = "SQL files -- may contain credentials, connection strings, or password hashes"
+match_location = "FilePath"
+match_type = "Regex"
+patterns = ['(?:^|/)(?:wireguard/[^/]+|wg\d+)\.conf$']
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "WireGuard interface configs -- hold the interface private key"
 
 [[rules]]
-name = "PowerShellFiles"
+name = "WebAppSecretConfigs"
 scope = "FileEnumeration"
-match_location = "FileExtension"
+match_location = "FileName"
 match_type = "Exact"
-patterns = ["ps1", "psm1", "psd1"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns", "TokenPatterns"]
-description = "PowerShell scripts -- may contain hardcoded credentials"
-
-[[rules]]
-name = "WindowsBatchFiles"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["bat", "cmd"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "TokenPatterns"]
-description = "Windows batch scripts -- may contain hardcoded credentials"
+patterns = [
+    "wp-config.php", "LocalSettings.php", "configuration.php",
+    "config.inc.php", "database.yml", "secrets.yml",
+]
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "Web application configs that hold database passwords and signing keys"
 
 [[rules]]
 name = "PackageManagerAuthFiles"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Exact"
-patterns = [".npmrc", ".pypirc", ".yarnrc", ".gemrc"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "TokenPatterns"]
-description = "Package manager config files -- often contain auth tokens for private registries"
-
-[[rules]]
-name = "GenericSecretsFiles"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "Regex"
-patterns = ['(?i)(secret|credential)s?\.(ya?ml|json|toml|xml|txt|conf|env)$']
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns", "TokenPatterns"]
-description = "Files named secrets/credentials -- likely contain sensitive material"
-
-[[rules]]
-name = "ApplicationConfigFiles"
-scope = "FileEnumeration"
-match_location = "FileName"
-match_type = "Regex"
-patterns = [
-    '(?i)^appsettings(\.[a-z]+)?\.json$',
-    '(?i)^application(-[a-z]+)?\.(ya?ml|properties)$',
-    '(?i)^bootstrap\.(ya?ml|properties)$',
-]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "ConnectionStrings"]
-description = "Application framework config files -- Spring Boot, ASP.NET Core"
+patterns = [".npmrc", ".pypirc", ".yarnrc", ".yarnrc.yml", ".gemrc"]
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+description = "Package manager configs -- often hold auth tokens for private registries"
 
 [[rules]]
 name = "SshCustomKeyNames"
@@ -415,52 +242,66 @@ triage = "Red"
 description = "SSH private keys with custom names -- common in DevOps workflows"
 
 [[rules]]
-name = "GradleGroovyFiles"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["gradle", "groovy"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns", "TokenPatterns"]
-description = "Gradle and Groovy files -- may contain embedded credentials in build configs"
-
-[[rules]]
-name = "JavaPropertiesFiles"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["properties"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "ConnectionStrings"]
-description = "Java properties files -- commonly contain database and service credentials"
-
-[[rules]]
-name = "TemplateFiles"
-scope = "FileEnumeration"
-match_location = "FileExtension"
-match_type = "Exact"
-patterns = ["j2", "jinja", "jinja2", "erb", "twig"]
-action = "Relay"
-relay_targets = ["CredentialPatterns", "CloudKeyPatterns"]
-description = "Template files -- Ansible Jinja, Rails ERB, PHP Twig may embed credentials"
-
-[[rules]]
 name = "DiagnosticSecretFiles"
 scope = "FileEnumeration"
 match_location = "FileName"
 match_type = "Exact"
 patterns = [
     ".netrc",
+    "_netrc",
     ".pgpass",
     ".git-credentials",
     ".dockercfg",
     ".esmtprc",
+    ".mylogin.cnf",
     "master.key",
     "logins.json",
+    "key4.db",
+    "Login Data",
+    "credentials.tfrc.json",
+    "initialAdminPassword",
     "recentservers.xml",
     "sitemanager.xml",
     "filezilla.xml",
 ]
 action = "Snaffle"
 triage = "Red"
-description = "Files whose name alone reliably indicates stored credentials -- netrc, pgpass, git-credentials, dockercfg, Rails master.key, Firefox logins, FileZilla server lists"
+description = "Files whose name alone reliably indicates stored credentials -- netrc, pgpass, git-credentials, dockercfg, Rails master.key, browser password stores, Terraform Cloud tokens, Jenkins initial admin password, FileZilla server lists"
+
+[[rules]]
+name = "KerberosCache"
+scope = "FileEnumeration"
+match_location = "FileName"
+match_type = "Regex"
+patterns = ['(?i)^krb5cc(?:_|$)', '(?i)\.(?:ccache|kirbi)$']
+action = "Snaffle"
+triage = "Red"
+description = "Kerberos credential caches and ticket exports -- live tickets usable for pass-the-ticket"
+
+[[rules]]
+name = "KubernetesConfigs"
+scope = "FileEnumeration"
+match_location = "FilePath"
+match_type = "Glob"
+patterns = [
+    "**/.kube/config",
+    "**/.kube/*.conf",
+    "**/kubeconfig",
+    "**/*.kubeconfig",
+    "**/kubernetes/*.conf",
+]
+action = "Snaffle"
+triage = "Red"
+report = "IfUnscanned"
+relay_targets = ["KubeconfigCredentials"]
+description = "Kubeconfig files -- cluster credentials (client keys, tokens)"
+
+[[rules]]
+name = "CyberArkCredFiles"
+scope = "FileEnumeration"
+match_location = "FileExtension"
+match_type = "Exact"
+patterns = ["cred"]
+action = "Snaffle"
+triage = "Red"
+description = "CyberArk credential files"

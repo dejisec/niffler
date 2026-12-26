@@ -1,229 +1,327 @@
+//! Each counter is declared once, in `counters!` below.
+
+use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Thread-safe pipeline statistics with atomic counters.
-/// Shared across pipeline phases via `Arc<PipelineStats>`.
-#[derive(Debug)]
-pub struct PipelineStats {
-    pub hosts_scanned: AtomicU64,
-    pub exports_found: AtomicU64,
-    pub exports_failed: AtomicU64,
-    pub exports_denied: AtomicU64,
-    pub dirs_walked: AtomicU64,
-    pub files_discovered: AtomicU64,
-    pub files_content_scanned: AtomicU64,
-    pub files_skipped_permission: AtomicU64,
-    pub files_skipped_size: AtomicU64,
-    pub files_skipped_binary: AtomicU64,
-    pub findings: AtomicU64,
-    pub findings_written: AtomicU64,
-    pub findings_dropped: AtomicU64,
-    pub errors_transient: AtomicU64,
-    pub errors_stale: AtomicU64,
-    pub errors_connection: AtomicU64,
-    pub bytes_read: AtomicU64,
-    pub scanner_retries: AtomicU64,
+use crate::output::{SinkCounters, SinkCountsSnapshot};
+use crate::store::ScanTotals;
+
+macro_rules! counters {
+    ($($(#[$doc:meta])* $variant:ident => $field:ident),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Counter {
+            $($(#[$doc])* $variant),*
+        }
+
+        impl Counter {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
+
+            /// The snapshot field (and `stats` JSON key) of this counter.
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($field)),*
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+        pub struct StatsSnapshot {
+            $($(#[$doc])* pub $field: u64,)*
+            pub sink: SinkCountsSnapshot,
+        }
+
+        impl StatsSnapshot {
+            #[must_use]
+            pub const fn get(&self, c: Counter) -> u64 {
+                match c {
+                    $(Counter::$variant => self.$field),*
+                }
+            }
+        }
+
+        impl PipelineStats {
+            #[must_use]
+            pub fn snapshot(&self) -> StatsSnapshot {
+                StatsSnapshot {
+                    $($field: self.get(Counter::$variant),)*
+                    sink: self.sink.snapshot(),
+                }
+            }
+        }
+    };
 }
 
+counters! {
+    /// Gauge: addresses and names the target set holds.
+    HostsTargeted => hosts_targeted,
+    /// Targets the sweep finished with, probed or not; reaches `hosts_targeted`.
+    HostsProbed => hosts_probed,
+    /// Of the probed targets: not probed on the network (explicit-only, covered, excluded).
+    HostsSkipped => hosts_skipped,
+    /// Port 2049 open, or portmap lists NFS or MOUNT.
+    HostsWithNfs => hosts_with_nfs,
+    HostsWithExports => hosts_with_exports,
+    /// Hosts whose name did not resolve or whose export listing failed.
+    HostsFailed => hosts_failed,
+    /// Exports inventoried, walked or not.
+    ExportsFound => exports_found,
+    ExportsQueued => exports_queued,
+    /// Exports not walked: discarded by a share rule or covered by another walk root.
+    ExportsSkipped => exports_skipped,
+    /// Misconfiguration records worth reporting (`MisconfigRecord::triage` is set).
+    MisconfigsFound => misconfigs_found,
+    /// Panics caught in a discovery host, export or check task.
+    DiscoveryPanics => discovery_panics,
+
+    /// Exports whose walk ended Complete, Partial or Covered.
+    ExportsWalked => exports_walked,
+    /// Of the walked exports: some directories were not listed or a walk limit was reached.
+    ExportsPartial => exports_partial,
+    /// Of the walked exports: another export of the same host already walked this one.
+    ExportsCovered => exports_covered,
+    /// Exports whose walk failed, denials included.
+    ExportsFailed => exports_failed,
+    /// Exports whose mount (discovery: never queued) or root (walker: also failed) was denied.
+    ExportsDenied => exports_denied,
+    /// Of the denied exports: refused at mount by discovery, so never queued or failed.
+    ExportsMountDenied => exports_mount_denied,
+
+    /// Times a host's circuit breaker opened.
+    HostCooldowns => host_cooldowns,
+    /// Hosts given up after `health.max_down_secs` of unavailability.
+    HostsUnavailable => hosts_unavailable,
+
+    DirsWalked => dirs_walked,
+    DirsDenied => dirs_denied,
+    /// Listing failed, but not denied or vanished.
+    DirsFailed => dirs_failed,
+    DirsVanished => dirs_vanished,
+    /// Pruned by a Discard directory rule.
+    DirsDiscarded => dirs_discarded,
+    /// Listing cut short or returned incomplete.
+    DirsTruncated => dirs_truncated,
+    /// Not entered because of `max_depth`.
+    DirsDepthTruncated => dirs_depth_truncated,
+    /// Not entered because an export budget ran out.
+    DirsBudgetSkipped => dirs_budget_skipped,
+    /// Already visited in this export (cycles, hard-linked directories).
+    DirsSkippedCycle => dirs_skipped_cycle,
+    /// The root of another export of the same host.
+    DirsSkippedNested => dirs_skipped_nested,
+
+    /// Directory entries ignored: invalid names, devices, sockets and FIFOs.
+    EntriesSkipped => entries_skipped,
+    /// Symlinks found; each is also a discovered file that ends name-only.
+    SymlinksSeen => symlinks_seen,
+
+    /// Files handed to the scanner. Each ends in exactly one terminal counter below.
+    FilesDiscovered => files_discovered,
+    /// Terminal: discarded by a file rule before any read.
+    FilesDiscarded => files_discarded,
+    /// Terminal: classified by name and metadata only (enumerate mode, symlinks, files no
+    /// content rule wants).
+    FilesNameOnly => files_name_only,
+    /// Terminal: content read and classified, possibly only a prefix (`files_truncated`).
+    FilesContentScanned => files_content_scanned,
+    /// Terminal.
+    FilesDenied => files_denied,
+    /// Terminal: the file disappeared or changed type before it was read.
+    FilesVanished => files_vanished,
+    /// Terminal: the read failed for another reason.
+    FilesFailed => files_failed,
+    /// Terminal.
+    FilesTimedOut => files_timed_out,
+    /// Terminal: the host was given up before the file could be read.
+    FilesHostUnavailable => files_host_unavailable,
+
+    /// Detail of a scanned file: only the first `max_scan_size` bytes were read.
+    FilesTruncated => files_truncated,
+    /// Detail of a scanned file: the content is binary, so only bytes rules ran.
+    FilesBinary => files_binary,
+    /// Detail of a scanned file.
+    FilesUtf16 => files_utf16,
+    BytesRead => bytes_read,
+
+    /// Findings the engine handed to the sink. Progress only: the user-facing total is the
+    /// sink's `written`.
+    FindingsEmitted => findings_emitted,
+
+    ConnsOpened => conns_opened,
+    /// Connections discarded because an operation left them unusable.
+    ConnsPoisoned => conns_poisoned,
+    ErrorsConnection => errors_connection,
+    Retries => retries,
+    /// Panics caught in a file or export task.
+    Panics => panics,
+}
+
+const TERMINAL: [Counter; 8] = [
+    Counter::FilesDiscarded,
+    Counter::FilesNameOnly,
+    Counter::FilesContentScanned,
+    Counter::FilesDenied,
+    Counter::FilesVanished,
+    Counter::FilesFailed,
+    Counter::FilesTimedOut,
+    Counter::FilesHostUnavailable,
+];
+
+pub struct PipelineStats {
+    values: [AtomicU64; Counter::ALL.len()],
+    pub sink: Arc<SinkCounters>,
+}
+
+// `[T; N]: Default` stops at 32 elements.
 impl Default for PipelineStats {
     fn default() -> Self {
         Self {
-            hosts_scanned: AtomicU64::new(0),
-            exports_found: AtomicU64::new(0),
-            exports_failed: AtomicU64::new(0),
-            exports_denied: AtomicU64::new(0),
-            dirs_walked: AtomicU64::new(0),
-            files_discovered: AtomicU64::new(0),
-            files_content_scanned: AtomicU64::new(0),
-            files_skipped_permission: AtomicU64::new(0),
-            files_skipped_size: AtomicU64::new(0),
-            files_skipped_binary: AtomicU64::new(0),
-            findings: AtomicU64::new(0),
-            findings_written: AtomicU64::new(0),
-            findings_dropped: AtomicU64::new(0),
-            errors_transient: AtomicU64::new(0),
-            errors_stale: AtomicU64::new(0),
-            errors_connection: AtomicU64::new(0),
-            bytes_read: AtomicU64::new(0),
-            scanner_retries: AtomicU64::new(0),
+            values: std::array::from_fn(|_| AtomicU64::new(0)),
+            sink: Arc::default(),
         }
+    }
+}
+
+impl fmt::Debug for PipelineStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PipelineStats")
+            .field(&self.snapshot())
+            .finish()
     }
 }
 
 impl PipelineStats {
-    pub fn inc_hosts_scanned(&self) {
-        self.hosts_scanned.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_exports_found(&self) {
-        self.exports_found.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_exports_failed(&self) {
-        self.exports_failed.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_exports_denied(&self) {
-        self.exports_denied.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_dirs_walked(&self) {
-        self.dirs_walked.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_files_discovered(&self) {
-        self.files_discovered.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_files_content_scanned(&self) {
-        self.files_content_scanned.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_files_skipped_permission(&self) {
-        self.files_skipped_permission
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_files_skipped_size(&self) {
-        self.files_skipped_size.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_files_skipped_binary(&self) {
-        self.files_skipped_binary.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_findings(&self) {
-        self.findings.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn add_findings_written(&self, n: u64) {
-        self.findings_written.fetch_add(n, Ordering::Relaxed);
-    }
-
-    pub fn inc_findings_dropped(&self) {
-        self.findings_dropped.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_errors_transient(&self) {
-        self.errors_transient.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_errors_stale(&self) {
-        self.errors_stale.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_errors_connection(&self) {
-        self.errors_connection.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn add_bytes_read(&self, n: u64) {
-        self.bytes_read.fetch_add(n, Ordering::Relaxed);
-    }
-
-    pub fn inc_scanner_retries(&self) {
-        self.scanner_retries.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Create a point-in-time copy by reading all atomic counters.
     #[must_use]
-    pub fn snapshot(&self) -> Self {
-        Self {
-            hosts_scanned: AtomicU64::new(self.hosts_scanned.load(Ordering::Relaxed)),
-            exports_found: AtomicU64::new(self.exports_found.load(Ordering::Relaxed)),
-            exports_failed: AtomicU64::new(self.exports_failed.load(Ordering::Relaxed)),
-            exports_denied: AtomicU64::new(self.exports_denied.load(Ordering::Relaxed)),
-            dirs_walked: AtomicU64::new(self.dirs_walked.load(Ordering::Relaxed)),
-            files_discovered: AtomicU64::new(self.files_discovered.load(Ordering::Relaxed)),
-            files_content_scanned: AtomicU64::new(
-                self.files_content_scanned.load(Ordering::Relaxed),
-            ),
-            files_skipped_permission: AtomicU64::new(
-                self.files_skipped_permission.load(Ordering::Relaxed),
-            ),
-            files_skipped_size: AtomicU64::new(self.files_skipped_size.load(Ordering::Relaxed)),
-            files_skipped_binary: AtomicU64::new(self.files_skipped_binary.load(Ordering::Relaxed)),
-            findings: AtomicU64::new(self.findings.load(Ordering::Relaxed)),
-            findings_written: AtomicU64::new(self.findings_written.load(Ordering::Relaxed)),
-            findings_dropped: AtomicU64::new(self.findings_dropped.load(Ordering::Relaxed)),
-            errors_transient: AtomicU64::new(self.errors_transient.load(Ordering::Relaxed)),
-            errors_stale: AtomicU64::new(self.errors_stale.load(Ordering::Relaxed)),
-            errors_connection: AtomicU64::new(self.errors_connection.load(Ordering::Relaxed)),
-            bytes_read: AtomicU64::new(self.bytes_read.load(Ordering::Relaxed)),
-            scanner_retries: AtomicU64::new(self.scanner_retries.load(Ordering::Relaxed)),
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn inc(&self, c: Counter) {
+        self.add(c, 1);
+    }
+
+    pub fn add(&self, c: Counter, n: u64) {
+        self.values[c as usize].fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// For gauges.
+    pub fn set(&self, c: Counter, v: u64) {
+        self.values[c as usize].store(v, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn get(&self, c: Counter) -> u64 {
+        self.values[c as usize].load(Ordering::Relaxed)
+    }
+
+    /// Findings newly stored for this scan.
+    #[must_use]
+    pub fn findings_written(&self) -> u64 {
+        self.sink.snapshot().written
+    }
+}
+
+impl StatsSnapshot {
+    #[must_use]
+    pub fn files_done(&self) -> u64 {
+        TERMINAL.iter().map(|&c| self.get(c)).sum()
+    }
+
+    /// Holds for every completed run.
+    #[must_use]
+    pub fn files_accounted(&self) -> bool {
+        self.files_discovered == self.files_done()
+    }
+
+    #[must_use]
+    pub const fn scan_totals(&self) -> ScanTotals {
+        ScanTotals {
+            hosts_probed: self.hosts_probed,
+            exports_found: self.exports_found,
+            files_seen: self.files_discovered,
+            files_read: self.files_content_scanned,
+            errors: self.errors_connection
+                + self.dirs_failed
+                + self.files_failed
+                + self.files_timed_out
+                + self.exports_failed,
+            findings_dropped: self.sink.dropped,
         }
+    }
+
+    /// The scan record's `stats` column: every counter by name, plus `sink`.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("a struct of integers always serializes")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[test]
-    fn stats_increment_individual_counters() {
-        let stats = PipelineStats::default();
-
-        stats.inc_hosts_scanned();
-        assert_eq!(stats.hosts_scanned.load(Ordering::Relaxed), 1);
-        stats.inc_hosts_scanned();
-        assert_eq!(stats.hosts_scanned.load(Ordering::Relaxed), 2);
-
-        stats.inc_findings();
-        assert_eq!(stats.findings.load(Ordering::Relaxed), 1);
-
-        stats.add_bytes_read(1024);
-        assert_eq!(stats.bytes_read.load(Ordering::Relaxed), 1024);
-    }
-
-    #[tokio::test]
-    async fn stats_concurrent_increment_from_multiple_tasks() {
-        let stats = Arc::new(PipelineStats::default());
-        let mut handles = Vec::new();
-
-        for _ in 0..10 {
-            let stats_clone = Arc::clone(&stats);
-            handles.push(tokio::spawn(async move {
-                for _ in 0..1000 {
-                    stats_clone.inc_files_discovered();
-                }
-            }));
+    fn the_totals_add_up_and_leave_out_what_is_counted_twice() {
+        let stats = PipelineStats::new();
+        for (i, c) in (0..).zip(Counter::ALL) {
+            stats.add(*c, 1000 + i);
         }
-
-        for handle in handles {
-            handle.await.unwrap();
-        }
-
-        assert_eq!(stats.files_discovered.load(Ordering::Relaxed), 10_000);
-    }
-
-    #[test]
-    fn stats_increment_export_failure_counters() {
-        let stats = PipelineStats::default();
-
-        stats.inc_exports_failed();
-        assert_eq!(stats.exports_failed.load(Ordering::Relaxed), 1);
-        stats.inc_exports_failed();
-        assert_eq!(stats.exports_failed.load(Ordering::Relaxed), 2);
-
-        stats.inc_exports_denied();
-        assert_eq!(stats.exports_denied.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn stats_snapshot_copies_all_counters() {
-        let stats = PipelineStats::default();
-        stats.inc_hosts_scanned();
-        stats.inc_hosts_scanned();
-        stats.inc_findings();
-        stats.inc_exports_failed();
-        stats.inc_exports_denied();
-        stats.add_bytes_read(1024);
-
         let snap = stats.snapshot();
-        assert_eq!(snap.hosts_scanned.load(Ordering::Relaxed), 2);
-        assert_eq!(snap.findings.load(Ordering::Relaxed), 1);
-        assert_eq!(snap.bytes_read.load(Ordering::Relaxed), 1024);
-        assert_eq!(snap.exports_found.load(Ordering::Relaxed), 0);
-        assert_eq!(snap.exports_failed.load(Ordering::Relaxed), 1);
-        assert_eq!(snap.exports_denied.load(Ordering::Relaxed), 1);
+        let json = snap.to_json();
+        for (i, c) in (0..).zip(Counter::ALL) {
+            assert_eq!(json[c.name()], 1000 + i, "{}", c.name());
+        }
+
+        let stats = PipelineStats::new();
+        let ends = [
+            Counter::FilesDiscarded,
+            Counter::FilesNameOnly,
+            Counter::FilesContentScanned,
+            Counter::FilesDenied,
+            Counter::FilesVanished,
+            Counter::FilesFailed,
+            Counter::FilesTimedOut,
+            Counter::FilesHostUnavailable,
+        ];
+        for (i, end) in (1..).zip(ends) {
+            stats.inc(Counter::FilesDiscovered);
+            assert!(
+                !stats.snapshot().files_accounted(),
+                "{} missing",
+                end.name()
+            );
+            stats.inc(end);
+            assert!(stats.snapshot().files_accounted(), "{}", end.name());
+            assert_eq!(stats.snapshot().files_done(), i);
+        }
+        for detail in [
+            Counter::FilesTruncated,
+            Counter::FilesBinary,
+            Counter::FilesUtf16,
+            Counter::SymlinksSeen,
+            Counter::DirsDenied,
+            Counter::ExportsDenied,
+        ] {
+            stats.add(detail, 1000);
+        }
+        assert!(stats.snapshot().files_accounted(), "details are not files");
+
+        // One failed and one timed-out file above, and one bit for each other kind of error.
+        stats.add(Counter::ErrorsConnection, 4);
+        stats.add(Counter::DirsFailed, 8);
+        stats.add(Counter::ExportsFailed, 16);
+        stats.set(Counter::HostsProbed, 3);
+        stats.set(Counter::ExportsFound, 5);
+        stats.sink.add_dropped(7);
+        let want = ScanTotals {
+            hosts_probed: 3,
+            exports_found: 5,
+            files_seen: 8,
+            files_read: 1,
+            errors: 2 + 4 + 8 + 16,
+            findings_dropped: 7,
+        };
+        assert_eq!(stats.snapshot().scan_totals(), want);
     }
 }

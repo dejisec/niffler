@@ -1,0 +1,7 @@
+{% import "partials/_macros.html" as m %}
+{% include "partials/findings_rows.html" %}
+<div id="findings-pagination" hx-swap-oob="true" class="pagination">{% call m::pagination(v) %}{% endcall %}</div>
+{% call m::findings_state(v, true) %}{% endcall %}
+{% call m::facet_select("host-select", "host", "Host", "All hosts", v.hosts, true) %}{% endcall %}
+{% call m::facet_select("rule-select", "rule", "Rule", "All rules", v.rules, true) %}{% endcall %}
+{% call m::export_links(v, true) %}{% endcall %}

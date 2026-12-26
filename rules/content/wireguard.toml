@@ -3,9 +3,9 @@ name = "WireguardPrivateKey"
 scope = "ContentsEnumeration"
 match_location = "FileContentAsString"
 match_type = "Regex"
-patterns = ['(?i)PrivateKey\s*=\s*[A-Za-z0-9+/]{43}=']
+# a curve25519 key is 32 bytes: 43 base64 chars, the last one carrying 4 bits, then one '='
+patterns = ['(?m)^[ \t]*(?i:PrivateKey)[ \t]*=[ \t]*(?P<secret>[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=)']
 action = "Snaffle"
 triage = "Black"
-max_size = 1048576
 context_bytes = 200
-description = "Wireguard private key"
+description = "WireGuard private key"
