@@ -186,10 +186,10 @@ The tests named here are in the `live` test binary.
   `server/exports.d/*.exports` (kernel `/etc/exports.d`) and `server/ganesha.d/*.conf`
   (appended to the ganesha config).
 - `host` (`lab/extensions/host.yaml`): publishes the main server's rpcbind (111), nfsd (2049) and mountd
-  (20048) on 127.0.0.1 for either kind, so a macOS release binary can scan the lab from the host (see
-  [CONTRIBUTING.md](../CONTRIBUTING.md#before-the-release)). The host ports come from
-  `LAB_HOST_RPCBIND_PORT`, `LAB_HOST_NFS_PORT` and `LAB_HOST_MOUNTD_PORT`; unset, Docker picks ephemeral
-  ports, so every normal run (the file is always applied) leaves the host's own rpcbind or nfsd alone. The
+  (20048) on 127.0.0.1 for either kind, so a macOS binary can scan the lab from the host. The
+  host ports come from `LAB_HOST_RPCBIND_PORT`, `LAB_HOST_NFS_PORT` and `LAB_HOST_MOUNTD_PORT`; unset,
+  Docker picks ephemeral ports, so every normal run (the file is always applied) leaves the host's own
+  rpcbind or nfsd alone. The
   v4 check needs only `LAB_HOST_NFS_PORT=2049`:
   `LAB_HOST_NFS_PORT=2049 lab/run.sh --server ganesha --keep`, then
   `niffler scan 127.0.0.1 --nfs-version 4 -d lab-v4.db`. Without MOUNT, discovery walks the

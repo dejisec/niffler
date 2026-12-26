@@ -2,6 +2,12 @@
 
 All notable changes to Niffler are recorded here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+- Upstream libnfs is reviewed up to commit `f81044a`. That commit makes a directory listing fail when the server
+  sends a name containing `/`. It is not backported: Niffler already leaves such entries out and keeps the rest
+  of the listing.
+
 ## [2.0.0] - 2026-12-25
 
 2.0 reworks discovery, walking, scanning, storage, the terminal and web interfaces, and the shell.

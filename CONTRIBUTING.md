@@ -160,8 +160,7 @@ The tests find the TOML blocks and the shell table by the `<!-- readme-test: …
 Keep those comments, and put any other TOML snippet in a `text` block.
 
 With every user-visible change, update the page that holds the fact and the `## [Unreleased]` section of
-CHANGELOG.md. When `Cargo.toml` already has the version of the next release (no `-dev`), the entry goes in
-that version's section instead. After a release, `Cargo.toml` moves to the next `-dev` version.
+CHANGELOG.md. After a release, `Cargo.toml` moves to the next `-dev` version.
 
 The wiki describes the latest release and goes live with every push to it. Commit changes for an unreleased
 version there locally and push them just before the release is tagged. CI's `wiki` job runs the tests above
@@ -187,9 +186,9 @@ the weekly run it only reports.
      release tag (new `LIBNFS_SHA256`, merged patches dropped, `LIBNFS_PATCHLEVEL=1`). Then cut a
      patch release.
   3. Anything else waits for the next minor release.
-  4. Always update `LIBNFS_REVIEWED_HEAD` and the libnfs table in THIRD_PARTY_NOTICES.md, then run
-     the lab (`lab/run.sh`). `tests/e2e/project.rs` fails if the
-     notices and the patches disagree.
+  4. Always update `LIBNFS_REVIEWED_HEAD`. When the pin or the patches change, also update the libnfs
+     section of THIRD_PARTY_NOTICES.md and run the lab (`lab/run.sh`). `tests/e2e/project.rs` fails if
+     the notices and the patches disagree.
 
 ## Releasing
 
@@ -201,44 +200,24 @@ by hand.
 
 ### Before the release
 
-1. Check the state of the project:
-   - `main` is green, and so is the latest Release dry run (the weekly one, or run it from the
-     Actions tab). In the dry run's "Verify version" job, the advisory "Release environment
-     requires approval" step passed; if it shows an error, fix the
-     [repository settings](#repository-settings) first.
-   - Review libnfs upstream with `ci/libnfs-watch.sh` (it reports a newer release and, if master has
-     moved, prints a GitHub compare link from `LIBNFS_REVIEWED_HEAD`) and close or act on any open
-     `upstream-libnfs` issue. Follow the update policy under
-     [Third-party code](#third-party-code): backport client memory-safety and hostile-reply fixes, or note
-     why a commit doesn't apply, then move `LIBNFS_REVIEWED_HEAD`.
-   - Run the lab cells CI treats as informational, on Linux or Docker Desktop:
-     `lab/run.sh --server kernel` (kernel nfsd, including the `shell` suite),
-     then `lab/run.sh --down`.
-2. Check the macOS binary by hand. Download the `niffler-aarch64-apple-darwin` artifact of the dry run
-   and unpack it, then start the lab with the `host` extension:
-   `LAB_HOST_NFS_PORT=2049 lab/run.sh --server ganesha --keep`. Run
-   `xattr -d com.apple.quarantine niffler` if macOS asks, then
-   `./niffler scan 127.0.0.1 --nfs-version 4 -d lab-v4.db`: exit 0 and at least one `BLACK` line.
-   Use ganesha: on kernel nfsd the v4 pseudo-root holds the krb5-only export and the walk finds nothing
-   (see [lab/README.md](lab/README.md#extensions)). Stop the
-   lab with `lab/run.sh --down`.
-3. Check the dashboard in a normal browser (not an automated one, whose script injection reports
-   false CSP violations) with `niffler serve` on that database:
-   - the token landing page and the dashboard log no CSP violation in the developer console;
-   - switching the theme in one tab changes it in a second tab;
-   - after a bulk action, typing in the search box still filters;
-   - middle-clicking an export link downloads the export in a new tab;
-   - through a real SSH tunnel to `niffler serve` on another machine (the `ssh -L 9000:127.0.0.1:8080`
-     recipe in [Web dashboard](https://github.com/dejisec/niffler/wiki/Web-Dashboard#remote-access)), the
-     printed URL with port 9000 opens the dashboard.
+- `main` is green, and so is the latest Release dry run (the weekly one, or run it from the
+  Actions tab). In the dry run's "Verify version" job, the advisory "Release environment
+  requires approval" step passed; if it shows an error, fix the
+  [repository settings](#repository-settings) first.
+- Review libnfs upstream with `ci/libnfs-watch.sh` (it reports a newer release and, if master has
+  moved, prints a GitHub compare link from `LIBNFS_REVIEWED_HEAD`) and close or act on any open
+  `upstream-libnfs` issue. Follow the update policy under
+  [Third-party code](#third-party-code): backport client memory-safety and hostile-reply fixes, or note
+  why a commit doesn't apply, then move `LIBNFS_REVIEWED_HEAD`.
+- Run the lab job whose failure CI ignores, on Linux or Docker Desktop:
+  `lab/run.sh --server kernel` (kernel nfsd, including the `shell` suite).
 
 ### Tagging
 
 1. Set `version` in Cargo.toml (drop `-dev`) and run `cargo build` once (without `--locked`) so
-   Cargo.lock agrees. Skip this when the version is already the one to release.
+   Cargo.lock agrees.
 2. In CHANGELOG.md, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` and add its link reference.
-   If the section already has that heading, set its date to the day of the tag: a test requires a dated
-   heading as soon as Cargo.toml has a version without `-dev`, so the date there may be an earlier one.
+   The date is the day of the tag.
    Nothing may be left under `## [Unreleased]`, because the release notes are cut from the version's
    section only. Optionally cross-check with `git cliff --unreleased --tag vX.Y.Z --strip all`: every
    entry in its "Breaking changes" section must be covered by "Upgrading".
@@ -286,7 +265,5 @@ These can't be set from the workflow:
 
 - An environment `release` with a required reviewer (self-review allowed, so a sole maintainer can
   approve their own tag) and the deployment rule "tags `v*`".
-- A tag ruleset that restricts creating `v*` tags to maintainers.
-- Workflow permissions that allow GitHub Actions to create releases.
 - A weekly `Upstream watch` workflow opens an `upstream-libnfs` issue when libnfs tags a release or
   its master moves past `LIBNFS_REVIEWED_HEAD`; issues need to be enabled.

@@ -1,5 +1,5 @@
-# Publishes the main server on 127.0.0.1 for the manual macOS-artifact check
-# (CONTRIBUTING "Releasing"). Unset variables give ephemeral host ports, so normal lab runs
+# Publishes the main server on 127.0.0.1, so a macOS binary can scan the lab from the host
+# (lab/README.md "Extensions"). Unset variables give ephemeral host ports, so normal lab runs
 # never collide with a host's own rpcbind or nfsd.
 x-host-ports: &host-ports
   ports:
